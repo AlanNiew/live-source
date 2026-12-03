@@ -24,7 +24,7 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 
 ## 环境变量（.env）
 
-键：`API_TOKEN`、`HNTV_SECRET_KEY`、`ADMIN_PASSWORD`（管理后台登录密码，**默认空 = 管理功能整体禁用**）、`email`、`password`（QQ/163 邮箱授权码）、`BILIBILI_COOKIE`、`BILIBILI_ONLY_MODE`、`BILIBILI_DIRECT_SEGMENTS`、`PUBLIC_BASE_URL`、`MUSIC_API_BASE`。`.env` 已被 git 移除跟踪（历史中已清除，见 `.env.example` 打码模板），**不要提交或打印其内容**。
+键：`API_TOKEN`、`HNTV_SECRET_KEY`、`ADMIN_PASSWORD`（管理后台登录密码，**默认空 = 管理功能整体禁用**）、`email`、`password`（QQ/163 邮箱授权码）、`BILIBILI_COOKIE`、`BILIBILI_ONLY_MODE`、`BILIBILI_DIRECT_SEGMENTS`、`PUBLIC_BASE_URL`、`MUSIC_API_BASE`、`MUSIC_COOKIE_SECRET`（音乐后台必需，缺失则无法加密保存公用会员 cookie）。`.env` 已被 git 移除跟踪（历史中已清除，见 `.env.example` 打码模板），**不要提交或打印其内容**。
 
 - `API_TOKEN` / `HNTV_SECRET_KEY` 在 `config.py` 有弱默认值兜底（`hntv-secret-token-2025` / `6ca114a836ac7d73`），生产必须显式覆盖
 - 上游 HNTV API 鉴权 = `timestamp` + `sign` 两个请求头，`sign = sha256(SECRET_KEY + timestamp)`（`core/hntv_client.py:CryptoUtils`）
@@ -83,10 +83,10 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 
 ## 音乐接入（core/music.py）
 
-- 上游是用户自建 ge-whale-music 网易云接口（`MUSIC_API_BASE`，默认 `http://60.204.147.98:15001`），只做**元数据转发**：搜索/歌单详情/单曲详情/播放地址/歌词。播放地址是网易 CDN 直链（带时效签名），由客户端播放器直连，**不写流反代、不占本服务带宽**
-- 字段以实测为准（与 ge-whale-music 文档示例有出入）：歌曲对象封面是 `pic_url`、`duration` 是**秒**（float）；歌单对象封面是 `coverImgUrl`、`music_id` 为数字
-- 歌单管理：静态 `config.MUSIC_PLAYLISTS` + 动态 `music_playlists.json` 合并去重（动态优先），POST/DELETE `/api/music/playlists`（需 Bearer token）管理动态歌单，app 端（mytv-android 音乐模块）只认 `/api/music/*`
-- 上游自带 redis 缓存与 100 次/分钟/IP 限流，本层不加缓存直接透传；上游非 200 code 原样透传（调用方转 502 带原因）
+- 上游是用户自建 ge-whale-music 网易云接口（`MUSIC_API_BASE`，默认 `http://60.204.147.98:15001`）；本层用 `Authorization` 头把**公用会员 token**注入上游，`/login` 得到的 `MUSIC_U` cookie 由 `MUSIC_COOKIE_SECRET` 派生 Fernet key 加密后存 `music_account` 表（只存密文，页面仅露尾4位），每 12 小时自动重登，401/403 强制重登重试一次。App 只调 `/api/music/*`，**不下发任何会员凭证**
+- 字段以实测为准（与 ge-whale-music 文档示例有出入）：歌曲对象封面是 `pic_url`、`duration` 是**秒**（float）；歌单详情封面是 `coverImgUrl`、列表接口返回 `coverUrl`、`music_id` 为数字（App 用 FlexibleStringSerializer 兼容）
+- 歌单唯一数据源是 `music_playlists` 表（`/admin/music` 维护）；首次启动 `migrate_legacy_playlists()` 导入旧静态配置/json；旧 POST/DELETE `/api/music/playlists`（Bearer token）仍兼容。`/api/music/playlists` 返回 `{playlists:[{id,name,coverUrl,trackCount,description,creator}]}`
+- 上游 100 次/分钟/IP 限流：本层加内存 TTL 缓存（search 300s / music 600s / playlist 600s / player 30s / lyrics 86400s，仅缓存成功，key 含账号 stamp，上限 500）。上游非 200 code 由路由转 502 带原因
 
 ## 已知坑
 

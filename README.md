@@ -71,6 +71,8 @@ password=邮箱授权码（QQ/163 在邮箱设置中获取）
 
 可选键：`BILIBILI_COOKIE`（B 站高清）、`BILIBILI_ONLY_MODE`、`BILIBILI_DIRECT_SEGMENTS`、
 `PUBLIC_BASE_URL`、`MUSIC_API_BASE`（完整说明见 AGENTS.md「环境变量」）。
+启用后台音乐管理必须设置 `MUSIC_COOKIE_SECRET`（Fernet 加密密钥的来源，勿提交），
+否则公用会员 cookie 无法加密保存；在 `/admin/music` 填入网易云 `MUSIC_U` 后由后台登录上游。
 
 **`.env` 格式要求**：`KEY=VALUE` —— 键名后无空格、值不带引号、无行内注释，否则 docker `--env-file` 解析失败或值带引号导致 SMTP 认证失败。
 
