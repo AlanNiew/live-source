@@ -1,0 +1,221 @@
+{% extends "admin/base.html" %}
+{% block title %}音乐管理{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+  <div>
+    <div class="page-title"><i class="bi bi-music-note-list me-2 text-primary"></i>音乐管理</div>
+    <div class="text-secondary small">维护 App 音乐歌单与公用会员账号（cookie 加密落库，不会下发到客户端）</div>
+  </div>
+  <div class="page-actions">
+    <button class="btn btn-soft btn-sm" id="reloginBtn"><i class="bi bi-arrow-repeat me-1"></i>重新登录</button>
+    <button class="btn btn-primary btn-sm" id="testBtn"><i class="bi bi-patch-check me-1"></i>测试会员歌曲</button>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span><i class="bi bi-person-badge me-1"></i>公用会员账号</span>
+    <span id="accountBadge" class="badge bg-secondary">读取中…</span>
+  </div>
+  <div class="card-body">
+    <div id="accountInfo" class="small text-secondary mb-3">正在读取账号状态…</div>
+    <form class="row g-2 align-items-end" id="accountForm">
+      <div class="col-md-8">
+        <label class="form-label small fw-semibold">网易云 MUSIC_U（保存后立即登录验证）</label>
+        <input class="form-control" id="musicU" type="password" autocomplete="off"
+               placeholder="粘贴新的 MUSIC_U；留空保存不会生效">
+      </div>
+      <div class="col-md-4">
+        <button class="btn btn-primary w-100" type="submit" id="saveAccountBtn">
+          <i class="bi bi-shield-lock me-1"></i>保存并启用
+        </button>
+      </div>
+    </form>
+    <div class="small text-secondary mt-2">
+      需要 .env 配置 <code>MUSIC_COOKIE_SECRET</code>；cookie 只以密文入库，页面仅显示尾 4 位。
+      测试歌曲 ID（仅用于连通性验证）：
+      <input class="form-control form-control-sm d-inline-block w-auto mx-1" id="testSongId" placeholder="纯数字歌曲 ID">
+      <button class="btn btn-sm btn-outline-secondary" id="saveTestSongBtn">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span><i class="bi bi-list-ol me-1"></i>歌单列表（App 启动看到的顺序）</span>
+    <button class="btn btn-primary btn-sm" data-bs-toggle="collapse" data-bs-target="#addPlaylistCard">
+      <i class="bi bi-plus-lg me-1"></i>添加歌单
+    </button>
+  </div>
+  <div class="card-body">
+    <div class="collapse mb-3" id="addPlaylistCard">
+      <form class="row g-2 align-items-end" id="addPlaylistForm">
+        <div class="col-md-3">
+          <label class="form-label small fw-semibold">歌单 ID（纯数字）</label>
+          <input class="form-control" id="playlistId" placeholder="如 3778678" required>
+        </div>
+        <div class="col-md-5">
+          <label class="form-label small fw-semibold">名称（留空自动拉取）</label>
+          <input class="form-control" id="playlistName" placeholder="如 热歌榜">
+        </div>
+        <div class="col-md-4">
+          <button class="btn btn-primary w-100" type="submit"><i class="bi bi-plus-lg me-1"></i>添加</button>
+        </div>
+      </form>
+    </div>
+    <div class="table-responsive">
+      <table class="table table-sm align-middle mb-0">
+        <thead>
+          <tr>
+            <th style="width:6rem">排序</th>
+            <th>ID</th>
+            <th>名称</th>
+            <th style="width:5rem">启用</th>
+            <th style="width:5rem">操作</th>
+          </tr>
+        </thead>
+        <tbody id="playlistRows"><tr><td colspan="5" class="text-secondary">读取中…</td></tr></tbody>
+      </table>
+    </div>
+    <div id="playlistPager" class="d-flex justify-content-center mt-3"></div>
+  </div>
+</div>
+
+<script>
+let currentPage = 1;
+
+async function loadAccount() {
+  try {
+    const data = await api('/api/admin/music/account');
+    const badge = document.getElementById('accountBadge');
+    const ok = data.configured && data.status === 'ok';
+    badge.className = 'badge ' + (ok ? 'bg-success' : (data.configured ? 'bg-warning text-dark' : 'bg-secondary'));
+    badge.textContent = ok ? '会员已生效' : (data.configured ? '待验证/异常' : '未配置');
+    document.getElementById('accountInfo').textContent = data.configured
+      ? (`token: ${data.token_hint} · cookie: ${data.cookie_masked} · 更新: ${data.updated_at || '—'} · 状态: ${data.status}`
+         + (data.secret_configured ? '' : ' · 警告：.env 未配置 MUSIC_COOKIE_SECRET'))
+      : (data.secret_configured ? '尚未保存公用会员 cookie' : '请先在 .env 配置 MUSIC_COOKIE_SECRET 并重启服务');
+    document.getElementById('testSongId').value = data.test_song_id || '';
+  } catch (e) { toast(e.message, false); }
+}
+
+async function loadPlaylists(page = 1) {
+  currentPage = page;
+  try {
+    const data = await api(`/api/admin/music/playlists?page=${page}&page_size=20`);
+    const rows = document.getElementById('playlistRows');
+    rows.innerHTML = '';
+    if (!data.items.length) {
+      rows.innerHTML = '<tr><td colspan="5" class="text-secondary">暂无歌单，请添加</td></tr>';
+    }
+    data.items.forEach(p => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><input type="number" class="form-control form-control-sm sort-input" value="${esc(p.sort_order)}" data-id="${esc(p.id)}"></td>
+        <td class="font-monospace small">${esc(p.id)}</td>
+        <td><input type="text" class="form-control form-control-sm name-input" value="${esc(p.name)}" data-id="${esc(p.id)}"></td>
+        <td><input type="checkbox" class="form-check-input enabled-input" data-id="${esc(p.id)}" ${p.enabled ? 'checked' : ''}></td>
+        <td><button class="btn btn-sm btn-outline-danger delete-btn" data-id="${esc(p.id)}" data-name="${esc(p.name)}"><i class="bi bi-trash"></i></button></td>`;
+      rows.appendChild(tr);
+    });
+    rows.querySelectorAll('.sort-input, .name-input').forEach(el => {
+      el.addEventListener('change', () => savePlaylist(el.dataset.id));
+    });
+    rows.querySelectorAll('.enabled-input').forEach(el => {
+      el.addEventListener('change', () => savePlaylist(el.dataset.id));
+    });
+    rows.querySelectorAll('.delete-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!await confirmDialog({
+          title: '删除歌单',
+          message: `确定删除「${btn.dataset.name}」吗？App 下次启动后将不再显示。`,
+          okText: '删除', danger: true,
+        })) return;
+        try {
+          await api('/api/admin/music/playlists/' + encodeURIComponent(btn.dataset.id), 'DELETE');
+          toast('已删除');
+          loadPlaylists(currentPage);
+        } catch (e) { toast(e.message, false); }
+      });
+    });
+    renderPager(document.getElementById('playlistPager'), data, loadPlaylists);
+  } catch (e) { toast(e.message, false); }
+}
+
+function collectPlaylistFields(id) {
+  const row = document.querySelector(`#playlistRows [data-id="${CSS.escape(id)}"]`).closest('tr');
+  return {
+    name: row.querySelector('.name-input').value.trim(),
+    enabled: row.querySelector('.enabled-input').checked,
+    sortOrder: Number(row.querySelector('.sort-input').value) || 0,
+  };
+}
+
+async function savePlaylist(id) {
+  try {
+    await api('/api/admin/music/playlists/' + encodeURIComponent(id), 'PUT', collectPlaylistFields(id));
+    toast('已更新');
+  } catch (e) { toast(e.message, false); loadPlaylists(currentPage); }
+}
+
+document.getElementById('accountForm').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const btn = document.getElementById('saveAccountBtn');
+  btnLoading(btn, true, '保存中…');
+  try {
+    const result = await api('/api/admin/music/account', 'PUT', {musicU: document.getElementById('musicU').value.trim()});
+    toast(result.message);
+    document.getElementById('musicU').value = '';
+    loadAccount();
+  } catch (e) { toast(e.message, false); }
+  finally { btnLoading(btn, false); }
+});
+
+document.getElementById('reloginBtn').addEventListener('click', async ev => {
+  const btn = ev.currentTarget;
+  btnLoading(btn, true);
+  try { toast((await api('/api/admin/music/account/relogin', 'POST')).message); loadAccount(); }
+  catch (e) { toast(e.message, false); }
+  finally { btnLoading(btn, false); }
+});
+
+document.getElementById('testBtn').addEventListener('click', async ev => {
+  const btn = ev.currentTarget;
+  btnLoading(btn, true, '测试中…');
+  try {
+    const result = await api('/api/admin/music/account/test', 'POST', {
+      songId: document.getElementById('testSongId').value.trim(),
+    });
+    toast(result.message, result.ok);
+    loadAccount();
+  } catch (e) { toast(e.message, false); }
+  finally { btnLoading(btn, false); }
+});
+
+document.getElementById('saveTestSongBtn').addEventListener('click', async () => {
+  try {
+    await api('/api/admin/music/account/test-song', 'PUT', {
+      songId: document.getElementById('testSongId').value.trim(),
+    });
+    toast('测试歌曲已保存');
+  } catch (e) { toast(e.message, false); }
+});
+
+document.getElementById('addPlaylistForm').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  try {
+    await api('/api/admin/music/playlists', 'POST', {
+      id: document.getElementById('playlistId').value.trim(),
+      name: document.getElementById('playlistName').value.trim(),
+    });
+    toast('已添加');
+    document.getElementById('playlistId').value = '';
+    document.getElementById('playlistName').value = '';
+    loadPlaylists(1);
+  } catch (e) { toast(e.message, false); }
+});
+
+loadAccount();
+loadPlaylists();
+</script>
+{% endblock %}

@@ -5,14 +5,20 @@
 - 所有写操作 try/except 兜底：数据层失败不影响核心业务（聚合/监控照常跑）
 - 运行时设置（get_effective_*）：DB 优先、config 兜底，供监控/聚合/清理动态读取
 """
+
 import datetime
 import json
 import os
 import sqlite3
 import threading
 
-from config import (ADMIN_DB_PATH, GMT8, LOG_KEEP_DAYS, MONITOR_HISTORY_KEEP,
-                    STREAM_HISTORY_KEEP)
+from config import (
+    ADMIN_DB_PATH,
+    GMT8,
+    LOG_KEEP_DAYS,
+    MONITOR_HISTORY_KEEP,
+    STREAM_HISTORY_KEEP,
+)
 
 # 模块级写锁：SQLite 并发写串行化（监控线程 + API 线程）。
 # 用 RLock：数据层写失败打日志 → SqliteHandler 回写 save_log 会重入本锁（同线程）
@@ -61,6 +67,24 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT
 );
+-- 音乐公用会员账号：cookie 只以密文落库（密钥在 .env 的 MUSIC_COOKIE_SECRET），
+-- token 是上游 ge-whale-music 的用户标识，二者成对存在；单行表（id 恒为 1）。
+CREATE TABLE IF NOT EXISTS music_account (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  token TEXT NOT NULL,
+  cookie_enc TEXT NOT NULL,
+  status TEXT DEFAULT 'unknown',
+  updated_at TEXT
+);
+-- 音乐歌单：后台维护的唯一数据源（静态 config + 旧 json 仅作为迁移来源）
+CREATE TABLE IF NOT EXISTS music_playlists (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  enabled INTEGER DEFAULT 1,
+  sort_order INTEGER DEFAULT 0,
+  created_at TEXT,
+  updated_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_monitor_ts ON monitor_history(ts);
 CREATE INDEX IF NOT EXISTS idx_stream_ts ON stream_check_history(ts);
 CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts);
@@ -69,7 +93,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts);
 
 def _now():
     """当前 GMT+8 时间字符串（与项目其他时间一致）"""
-    return datetime.datetime.now(tz=GMT8).strftime('%Y-%m-%d %H:%M:%S')
+    return datetime.datetime.now(tz=GMT8).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _connect():
@@ -111,7 +135,8 @@ def _get_db_logger():
     global _db_logger
     if _db_logger is None:
         from core.logger import get_logger
-        _db_logger = get_logger('admin_db')
+
+        _db_logger = get_logger("admin_db")
     return _db_logger
 
 
@@ -155,13 +180,16 @@ def db_ready():
     try:
         if not os.path.exists(ADMIN_DB_PATH):
             return False
-        rows = _query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'")
+        rows = _query(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'"
+        )
         return bool(rows)
     except Exception:
         return False
 
 
 # ---------------------------------------------------------------- 运行时设置
+
 
 def _effective_raw(key):
     """settings 表原始值；未初始化/异常返回 None（不抛错）"""
@@ -197,7 +225,7 @@ def get_effective_bool(key, default):
     raw = _effective_raw(key)
     if raw is None:
         return default
-    return str(raw).strip().lower() in ('1', 'true', 'yes', 'on')
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
 def get_effective_json(key, default):
@@ -214,36 +242,42 @@ def get_effective_json(key, default):
 
 def is_alert_enabled(default=True):
     """告警开关：DB 设置 alert_enabled 布尔优先，未设置回退 default"""
-    return get_effective_bool('alert_enabled', default)
+    return get_effective_bool("alert_enabled", default)
 
 
 # ---------------------------------------------------------------- 源配置
 
+
 def get_sources(source_type=None):
     """查询源列表；type 为 None 返回全部，否则按类型过滤"""
     if source_type:
-        return _query("SELECT * FROM sources WHERE type=? ORDER BY sort_order, id",
-                      (source_type,))
+        return _query(
+            "SELECT * FROM sources WHERE type=? ORDER BY sort_order, id", (source_type,)
+        )
     return _query("SELECT * FROM sources ORDER BY type, sort_order, id")
 
 
 def get_enabled_public_urls():
     """已启用的公开源 url 列表（供聚合；空则调用方回退 config）"""
-    rows = _query("SELECT url FROM sources WHERE type='public' AND enabled=1 "
-                  "AND url IS NOT NULL AND url!='' ORDER BY sort_order, id")
-    return [r['url'] for r in rows]
+    rows = _query(
+        "SELECT url FROM sources WHERE type='public' AND enabled=1 "
+        "AND url IS NOT NULL AND url!='' ORDER BY sort_order, id"
+    )
+    return [r["url"] for r in rows]
 
 
 def get_enabled_bilibili_rooms():
     """已启用的 B 站房间配置列表 [{name, room_id} 或 {name, uid}]（供聚合；空则回退 config）"""
-    rows = _query("SELECT * FROM sources WHERE type='bilibili' AND enabled=1 "
-                  "ORDER BY sort_order, id")
+    rows = _query(
+        "SELECT * FROM sources WHERE type='bilibili' AND enabled=1 "
+        "ORDER BY sort_order, id"
+    )
     result = []
     for r in rows:
-        item = {"name": r['name']}
+        item = {"name": r["name"]}
         # url 字段存 room_id 或 uid（P2 定义：url 存 room_id）
-        if r['url'] and str(r['url']).isdigit():
-            item['room_id'] = int(r['url'])
+        if r["url"] and str(r["url"]).isdigit():
+            item["room_id"] = int(r["url"])
         result.append(item)
     return result
 
@@ -254,10 +288,13 @@ def add_source(source_type, name, url=None, enabled=1, sort_order=0):
     _execute(
         "INSERT INTO sources (type, url, name, enabled, sort_order, created_at, updated_at) "
         "VALUES (?,?,?,?,?,?,?)",
-        (source_type, url, name, 1 if enabled else 0, sort_order, ts, ts))
-    rows = _query("SELECT id FROM sources WHERE type=? AND name=? ORDER BY id DESC LIMIT 1",
-                  (source_type, name))
-    return rows[0]['id'] if rows else None
+        (source_type, url, name, 1 if enabled else 0, sort_order, ts, ts),
+    )
+    rows = _query(
+        "SELECT id FROM sources WHERE type=? AND name=? ORDER BY id DESC LIMIT 1",
+        (source_type, name),
+    )
+    return rows[0]["id"] if rows else None
 
 
 def update_source(source_id, name=None, url=None, enabled=None, sort_order=None):
@@ -290,10 +327,11 @@ def delete_source(source_id):
 
 # ---------------------------------------------------------------- 频道覆盖
 
+
 def get_channel_overrides():
     """全部频道覆盖 {channel_key: dict}"""
     rows = _query("SELECT * FROM channel_overrides")
-    return {r['channel_key']: r for r in rows}
+    return {r["channel_key"]: r for r in rows}
 
 
 def get_channel_override(channel_key):
@@ -302,7 +340,9 @@ def get_channel_override(channel_key):
     return rows[0] if rows else None
 
 
-def upsert_channel_override(channel_key, display_name=None, group_title=None, enabled=None):
+def upsert_channel_override(
+    channel_key, display_name=None, group_title=None, enabled=None
+):
     """新增或更新频道覆盖（key 唯一）"""
     existing = get_channel_override(channel_key)
     if existing:
@@ -321,13 +361,21 @@ def upsert_channel_override(channel_key, display_name=None, group_title=None, en
         sets.append("updated_at=?")
         params.append(_now())
         params.append(channel_key)
-        return _execute(f"UPDATE channel_overrides SET {', '.join(sets)} "
-                        "WHERE channel_key=?", params)
+        return _execute(
+            f"UPDATE channel_overrides SET {', '.join(sets)} WHERE channel_key=?",
+            params,
+        )
     _execute(
         "INSERT INTO channel_overrides (channel_key, display_name, group_title, enabled, updated_at) "
         "VALUES (?,?,?,?,?)",
-        (channel_key, display_name, group_title, 1 if enabled is None else (1 if enabled else 0),
-         _now()))
+        (
+            channel_key,
+            display_name,
+            group_title,
+            1 if enabled is None else (1 if enabled else 0),
+            _now(),
+        ),
+    )
     return 1
 
 
@@ -338,29 +386,42 @@ def delete_channel_override(channel_key):
 
 # ---------------------------------------------------------------- 监控历史
 
+
 def save_monitor_history(health_ok, m3u_ok, epg_ok, channel_count, epg_size, overall):
     """保存一轮常规健康检测结果，并清理超量旧数据"""
     _execute(
         "INSERT INTO monitor_history (ts, health_ok, m3u_ok, epg_ok, channel_count, epg_size, overall) "
         "VALUES (?,?,?,?,?,?,?)",
-        (_now(), 1 if health_ok else 0, 1 if m3u_ok else 0, 1 if epg_ok else 0,
-         channel_count, epg_size, 1 if overall else 0))
+        (
+            _now(),
+            1 if health_ok else 0,
+            1 if m3u_ok else 0,
+            1 if epg_ok else 0,
+            channel_count,
+            epg_size,
+            1 if overall else 0,
+        ),
+    )
     # 清理：只保留最近 N 轮（DB 设置优先，config 兜底）
-    _execute("DELETE FROM monitor_history WHERE id NOT IN "
-             "(SELECT id FROM monitor_history ORDER BY id DESC LIMIT ?)",
-             (get_effective_int('monitor_history_keep', MONITOR_HISTORY_KEEP),))
+    _execute(
+        "DELETE FROM monitor_history WHERE id NOT IN "
+        "(SELECT id FROM monitor_history ORDER BY id DESC LIMIT ?)",
+        (get_effective_int("monitor_history_keep", MONITOR_HISTORY_KEEP),),
+    )
 
 
 def get_monitor_history(limit=100, offset=0):
     """最近 N 轮健康检测历史（新→旧），offset 分页"""
-    return _query("SELECT * FROM monitor_history ORDER BY id DESC LIMIT ? OFFSET ?",
-                  (limit, offset))
+    return _query(
+        "SELECT * FROM monitor_history ORDER BY id DESC LIMIT ? OFFSET ?",
+        (limit, offset),
+    )
 
 
 def count_monitor_history():
     """健康检测历史总轮数"""
     rows = _query("SELECT COUNT(*) AS n FROM monitor_history")
-    return rows[0]['n'] if rows else 0
+    return rows[0]["n"] if rows else 0
 
 
 def save_stream_history_batch(rows):
@@ -372,36 +433,45 @@ def save_stream_history_batch(rows):
     """
     if not rows:
         return 0
-    _sql = ("INSERT INTO stream_check_history (ts, group_name, channel_name, url, ok, round_id) "
-            "VALUES (?,?,?,?,?,?)")
+    _sql = (
+        "INSERT INTO stream_check_history (ts, group_name, channel_name, url, ok, round_id) "
+        "VALUES (?,?,?,?,?,?)"
+    )
     with _db_lock:
         for ts, group_name, channel_name, url, ok, round_id in rows:
-            _execute_locked(_sql, (ts, group_name, channel_name, url, 1 if ok else 0, round_id))
+            _execute_locked(
+                _sql, (ts, group_name, channel_name, url, 1 if ok else 0, round_id)
+            )
         # 整轮清理：只保留最近 N 条（按 id 倒序；DB 设置优先，config 兜底）
-        _execute_locked("DELETE FROM stream_check_history WHERE id NOT IN "
-                        "(SELECT id FROM stream_check_history ORDER BY id DESC LIMIT ?)",
-                        (get_effective_int('stream_history_keep', STREAM_HISTORY_KEEP),))
+        _execute_locked(
+            "DELETE FROM stream_check_history WHERE id NOT IN "
+            "(SELECT id FROM stream_check_history ORDER BY id DESC LIMIT ?)",
+            (get_effective_int("stream_history_keep", STREAM_HISTORY_KEEP),),
+        )
     return len(rows)
 
 
 def save_stream_history(ts, group_name, channel_name, url, ok, round_id):
     """保存一条流探测记录（单条便捷接口，等价于单元素批量写入）"""
-    return save_stream_history_batch([(ts, group_name, channel_name, url, ok, round_id)])
+    return save_stream_history_batch(
+        [(ts, group_name, channel_name, url, ok, round_id)]
+    )
 
 
 # 流探测排序白名单：sort 参数 → 排序列（order=asc 反转方向）
-_STREAM_SORT_COLS = {'id': 'id', 'ts': 'ts', 'ok': 'ok'}
+_STREAM_SORT_COLS = {"id": "id", "ts": "ts", "ok": "ok"}
 
 
 def _stream_order_clause(sort, order):
     """流探测列表 ORDER BY 片段（白名单列，防止 SQL 注入）"""
-    col = _STREAM_SORT_COLS.get(sort, 'id')
-    direction = 'ASC' if order == 'asc' else 'DESC'
+    col = _STREAM_SORT_COLS.get(sort, "id")
+    direction = "ASC" if order == "asc" else "DESC"
     return f"{col} {direction}, id {direction}"
 
 
-def get_stream_history(limit=200, offset=0, unreachable_only=False,
-                       keyword=None, sort='id', order='desc'):
+def get_stream_history(
+    limit=200, offset=0, unreachable_only=False, keyword=None, sort="id", order="desc"
+):
     """最近流探测记录，支持不可达过滤/关键词/排序/offset 分页"""
     where, params = [], []
     if unreachable_only:
@@ -431,7 +501,7 @@ def count_stream_history(unreachable_only=False, keyword=None):
     if where:
         sql += " WHERE " + " AND ".join(where)
     rows = _query(sql, params)
-    return rows[0]['n'] if rows else 0
+    return rows[0]["n"] if rows else 0
 
 
 # ---------------------------------------------------------------- 日志
@@ -448,20 +518,24 @@ def _prune_expired_logs():
     """
     global _last_log_prune_date
     now = datetime.datetime.now(tz=GMT8)
-    today = now.strftime('%Y-%m-%d')
+    today = now.strftime("%Y-%m-%d")
     with _db_lock:
         if _last_log_prune_date == today:  # 锁内二次确认，防止并发重复清理
             return
-        cutoff = (now - datetime.timedelta(
-            days=get_effective_int('log_keep_days', LOG_KEEP_DAYS))).strftime('%Y-%m-%d %H:%M:%S')
+        cutoff = (
+            now
+            - datetime.timedelta(days=get_effective_int("log_keep_days", LOG_KEEP_DAYS))
+        ).strftime("%Y-%m-%d %H:%M:%S")
         if _execute_locked("DELETE FROM logs WHERE ts < ?", (cutoff,)) is not None:
             _last_log_prune_date = today
 
 
 def save_log(ts, level, module, message):
     """写一条日志（WARNING+ 才由 logger 调用，防膨胀）"""
-    _execute("INSERT INTO logs (ts, level, module, message) VALUES (?,?,?,?)",
-             (ts, level, module, message[:2000]))
+    _execute(
+        "INSERT INTO logs (ts, level, module, message) VALUES (?,?,?,?)",
+        (ts, level, module, message[:2000]),
+    )
     # 清理超期日志：每天（GMT+8）至多一次，避免每条日志都触发全表 DELETE
     _prune_expired_logs()
 
@@ -503,21 +577,22 @@ def count_logs(level=None, keyword=None):
         like = f"%{keyword}%"
         params.extend([like, like])
     rows = _query(sql, params)
-    return rows[0]['n'] if rows else 0
+    return rows[0]["n"] if rows else 0
 
 
 # ---------------------------------------------------------------- 设置
 
+
 def get_setting(key, default=None):
     """读设置项"""
     rows = _query("SELECT value FROM settings WHERE key=?", (key,))
-    return rows[0]['value'] if rows else default
+    return rows[0]["value"] if rows else default
 
 
 def get_settings():
     """全部设置项 {key: value}"""
     rows = _query("SELECT * FROM settings")
-    return {r['key']: r['value'] for r in rows}
+    return {r["key"]: r["value"] for r in rows}
 
 
 def set_setting(key, value):
@@ -527,3 +602,111 @@ def set_setting(key, value):
         _execute("INSERT INTO settings (key, value) VALUES (?,?)", (key, value))
     else:
         _execute("UPDATE settings SET value=? WHERE key=?", (value, key))
+
+
+# ---------------------------------------------------------------- 音乐（后台维护）
+
+
+def get_music_account():
+    """公用会员账号（单行）；未配置返回 None。cookie_enc 为密文，不对外展示"""
+    rows = _query(
+        "SELECT token, cookie_enc, status, updated_at FROM music_account WHERE id=1"
+    )
+    return rows[0] if rows else None
+
+
+def set_music_account(token, cookie_enc):
+    """写入/更新公用账号（cookie 必须是加密后的密文），状态重置为待验证"""
+    now = _now()
+    existing = get_music_account()
+    if existing is None:
+        _execute(
+            "INSERT INTO music_account (id, token, cookie_enc, status, updated_at) "
+            "VALUES (1,?,?,?,?)",
+            (token, cookie_enc, "unknown", now),
+        )
+    else:
+        _execute(
+            "UPDATE music_account SET token=?, cookie_enc=?, status='unknown', updated_at=? "
+            "WHERE id=1",
+            (token, cookie_enc, now),
+        )
+    return get_music_account()
+
+
+def update_music_account_status(status):
+    """更新账号状态（ok / unauthorized / unknown）"""
+    _execute("UPDATE music_account SET status=? WHERE id=1", (status,))
+
+
+def list_music_playlists(enabled_only=True):
+    """歌单列表：按 sort_order 排序；默认只返回启用的"""
+    sql = "SELECT * FROM music_playlists"
+    if enabled_only:
+        sql += " WHERE enabled=1"
+    sql += " ORDER BY sort_order, created_at, id"
+    return _query(sql)
+
+
+def get_music_playlist(playlist_id):
+    """按 id 查歌单；不存在返回 None"""
+    rows = _query("SELECT * FROM music_playlists WHERE id=?", (str(playlist_id),))
+    return rows[0] if rows else None
+
+
+def add_music_playlist(playlist_id, name, sort_order=0):
+    """新增歌单；已存在返回 False（改名用 update）"""
+    playlist_id = str(playlist_id)
+    if get_music_playlist(playlist_id):
+        return False
+    now = _now()
+    _execute(
+        "INSERT INTO music_playlists (id, name, enabled, sort_order, created_at, updated_at) "
+        "VALUES (?,?,1,?,?,?)",
+        (playlist_id, name or playlist_id, sort_order, now, now),
+    )
+    return get_music_playlist(playlist_id) is not None
+
+
+def update_music_playlist(playlist_id, name=None, enabled=None, sort_order=None):
+    """修改歌单名称/启停/排序；不存在返回 False"""
+    playlist_id = str(playlist_id)
+    if not get_music_playlist(playlist_id):
+        return False
+    updates, params = [], []
+    if name is not None:
+        updates.append("name=?")
+        params.append(name)
+    if enabled is not None:
+        updates.append("enabled=?")
+        params.append(1 if enabled else 0)
+    if sort_order is not None:
+        updates.append("sort_order=?")
+        params.append(sort_order)
+    if updates:
+        updates.append("updated_at=?")
+        params.append(_now())
+        params.append(playlist_id)
+        _execute(f"UPDATE music_playlists SET {', '.join(updates)} WHERE id=?", params)
+    return True
+
+
+def delete_music_playlist(playlist_id):
+    """删除歌单；不存在返回 False"""
+    playlist_id = str(playlist_id)
+    if not get_music_playlist(playlist_id):
+        return False
+    _execute("DELETE FROM music_playlists WHERE id=?", (playlist_id,))
+    return True
+
+
+def import_legacy_music_playlists(items):
+    """迁移旧 config.MUSIC_PLAYLISTS / music_playlists.json：只补不存在的 id，返回新增条数"""
+    imported = 0
+    for index, item in enumerate(items or []):
+        playlist_id = str(item.get("id") or "").strip()
+        if not playlist_id.isdigit():
+            continue
+        if add_music_playlist(playlist_id, item.get("name"), sort_order=index):
+            imported += 1
+    return imported
