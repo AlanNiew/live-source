@@ -84,26 +84,49 @@
 <script>
 let currentPage = 1;
 
+/* 读取失败时把占位文案换成明确错误 + 重试按钮，避免永远停在「读取中」 */
+function renderAccountError(msg) {
+  const badge = document.getElementById('accountBadge');
+  badge.className = 'badge bg-danger';
+  badge.textContent = '读取失败';
+  const info = document.getElementById('accountInfo');
+  info.innerHTML = `<span class="text-danger">读取账号状态失败：${esc(msg)}</span> `
+    + '<button class="btn btn-sm btn-outline-secondary ms-1" id="retryAccountBtn">重试</button>';
+  document.getElementById('retryAccountBtn').addEventListener('click', () => loadAccount());
+}
+
 async function loadAccount() {
+  const badge = document.getElementById('accountBadge');
+  badge.className = 'badge bg-secondary';
+  badge.textContent = '读取中…';
+  document.getElementById('accountInfo').textContent = '正在读取账号状态…';
   try {
     const data = await api('/api/admin/music/account');
-    const badge = document.getElementById('accountBadge');
     const ok = data.configured && data.status === 'ok';
     badge.className = 'badge ' + (ok ? 'bg-success' : (data.configured ? 'bg-warning text-dark' : 'bg-secondary'));
     badge.textContent = ok ? '会员已生效' : (data.configured ? '待验证/异常' : '未配置');
-    document.getElementById('accountInfo').textContent = data.configured
+    let info = data.configured
       ? (`token: ${data.token_hint} · cookie: ${data.cookie_masked} · 更新: ${data.updated_at || '—'} · 状态: ${data.status}`
          + (data.secret_configured ? '' : ' · 警告：.env 未配置 MUSIC_COOKIE_SECRET'))
       : (data.secret_configured ? '尚未保存公用会员 cookie' : '请先在 .env 配置 MUSIC_COOKIE_SECRET 并重启服务');
+    if (data.db_ready === false) {
+      info += ' · 警告：管理数据库未初始化（xml_data/admin.db 不可写？）';
+    } else if (data.music_tables_ready === false) {
+      info += ' · 警告：音乐数据表不存在（旧库未升级，重启服务会自动建表）';
+    }
+    document.getElementById('accountInfo').textContent = info;
     document.getElementById('testSongId').value = data.test_song_id || '';
-  } catch (e) { toast(e.message, false); }
+  } catch (e) { renderAccountError(e.message); }
 }
 
 async function loadPlaylists(page = 1) {
   currentPage = page;
+  const rows = document.getElementById('playlistRows');
+  rows.innerHTML = '<tr><td colspan="5" class="text-secondary">读取中…</td></tr>';
+  document.getElementById('playlistPager').innerHTML = '';
   try {
     const data = await api(`/api/admin/music/playlists?page=${page}&page_size=20`);
-    const rows = document.getElementById('playlistRows');
+    if (!Array.isArray(data.items)) throw new Error('返回格式异常');
     rows.innerHTML = '';
     if (!data.items.length) {
       rows.innerHTML = '<tr><td colspan="5" class="text-secondary">暂无歌单，请添加</td></tr>';
@@ -139,7 +162,13 @@ async function loadPlaylists(page = 1) {
       });
     });
     renderPager(document.getElementById('playlistPager'), data, loadPlaylists);
-  } catch (e) { toast(e.message, false); }
+  } catch (e) {
+    rows.innerHTML = `<tr><td colspan="5" class="text-danger">读取歌单失败：${esc(e.message)} `
+      + '<button class="btn btn-sm btn-outline-secondary ms-1" id="retryPlaylistBtn">重试</button></td></tr>';
+    const retry = document.getElementById('retryPlaylistBtn');
+    if (retry) retry.addEventListener('click', () => loadPlaylists(currentPage));
+    toast(e.message, false);
+  }
 }
 
 function collectPlaylistFields(id) {

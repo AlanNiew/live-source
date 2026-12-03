@@ -149,14 +149,34 @@
 <script>
 /* ===== 共享工具 ===== */
 
-/* 请求管理 API：自动带 JSON 头，401 跳登录页，非 2xx 抛 error 文案 */
-async function api(path, method = 'GET', body = null) {
+/* 请求管理 API：自动带 JSON 头，401 跳登录页，非 2xx 抛 error 文案
+ * 关键点：必须带超时 —— 后端单 worker 被慢请求占住时 fetch 会一直挂着，
+ * 页面就永远停在「读取中」。超时后抛错，由各页面渲染失败态并给重试入口。 */
+async function api(path, method = 'GET', body = null, timeoutMs = 20000) {
   const opts = {method, headers: {'Content-Type': 'application/json'}};
   if (body !== null) opts.body = JSON.stringify(body);
-  const resp = await fetch(path, opts);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  opts.signal = ctrl.signal;
+  let resp;
+  try {
+    resp = await fetch(path, opts);
+  } catch (e) {
+    throw new Error(e.name === 'AbortError'
+      ? `请求超时（${Math.round(timeoutMs / 1000)}s）：后端无响应，请检查服务状态/日志`
+      : '网络错误：无法连接后端，请检查服务是否在线');
+  } finally { clearTimeout(timer); }
   if (resp.status === 401) { location.href = '/admin/login'; throw new Error('未登录'); }
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+  const text = await resp.text().catch(() => '');
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (e) { data = {}; }
+  if (!resp.ok) {
+    /* 404/405 且没有 JSON error：几乎都是「页面比后端新」（旧镜像没这个接口） */
+    if (!data.error && (resp.status === 404 || resp.status === 405)) {
+      throw new Error(`接口不存在（HTTP ${resp.status}）：后端版本可能过旧，请确认已部署最新镜像`);
+    }
+    throw new Error(data.error || ('HTTP ' + resp.status));
+  }
   return data;
 }
 

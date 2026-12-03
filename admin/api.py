@@ -785,14 +785,36 @@ def settings():
 # ---------------------------------------------------------------- 音乐（后台维护）
 
 
+def _ensure_music_schema():
+    """音乐表缺失时自愈（老库升级、启动时 init_db 失败等场景）
+
+    init_db 全是 CREATE ... IF NOT EXISTS，可安全重复调用；
+    表不存在时读接口会静默返回空，看起来像「配置全丢了」，所以先补建。
+    """
+    from admin import db
+
+    if db.db_ready() and db.music_schema_ready():
+        return True
+    db.init_db()
+    return db.music_schema_ready()
+
+
 @admin_api.route("/music/account", methods=["GET", "PUT"])
 def music_account():
     """公用会员账号：GET 状态（cookie 脱敏）/ PUT {musicU} 加密保存并登录验证"""
     from admin import db
 
+    _ensure_music_schema()
+
     if request.method == "GET":
-        info = MusicUtils.account_status()
-        info["test_song_id"] = db.get_setting("music_test_song_id", "") or ""
+        try:
+            info = MusicUtils.account_status()
+            info["test_song_id"] = db.get_setting("music_test_song_id", "") or ""
+            # 诊断信息：让页面能区分「确实没配」与「数据库/表缺失」
+            info["db_ready"] = db.db_ready()
+            info["music_tables_ready"] = db.music_schema_ready()
+        except Exception as e:
+            return jsonify({"error": f"读取账号状态失败: {str(e)}"}), 500
         return jsonify(info)
     data = request.get_json(silent=True) or {}
     music_u = (data.get("musicU") or "").strip()
@@ -856,6 +878,7 @@ def music_admin_playlists():
     """后台歌单列表（含禁用项，按排序）：统一分页包裹"""
     from admin import db
 
+    _ensure_music_schema()
     page, page_size = _paging_params()
     all_rows = (
         db.list_music_playlists(enabled_only=False)
@@ -867,7 +890,9 @@ def music_admin_playlists():
     )
     total = len(all_rows)
     items = all_rows[(page - 1) * page_size : page * page_size]
-    return jsonify(_envelope(items, total, page, page_size))
+    payload = _envelope(items, total, page, page_size)
+    payload["music_tables_ready"] = db.music_schema_ready()
+    return jsonify(payload)
 
 
 @admin_api.route("/music/playlists", methods=["POST"])
@@ -877,6 +902,7 @@ def music_admin_add_playlist():
     playlist_id = (data.get("id") or "").strip()
     if not playlist_id.isdigit():
         return jsonify({"error": "歌单 ID 必须为纯数字"}), 400
+    _ensure_music_schema()
     try:
         MusicUtils.add_playlist(playlist_id, (data.get("name") or "").strip() or None)
     except ValueError as e:
@@ -892,6 +918,7 @@ def music_admin_update_playlist(playlist_id):
     """修改歌单：body {name?, enabled?, sortOrder?}"""
     from admin import db
 
+    _ensure_music_schema()
     if not db.db_ready():
         return jsonify({"error": "管理数据库未初始化"}), 503
     data = request.get_json(silent=True) or {}
@@ -916,6 +943,7 @@ def music_admin_update_playlist(playlist_id):
 @admin_api.route("/music/playlists/<playlist_id>", methods=["DELETE"])
 def music_admin_delete_playlist(playlist_id):
     """删除歌单（不影响静态 config 中的旧配置）"""
+    _ensure_music_schema()
     removed, _ = MusicUtils.remove_playlist(playlist_id)
     if not removed:
         return jsonify({"error": "歌单不存在"}), 404

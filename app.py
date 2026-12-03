@@ -8,7 +8,14 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, Response, abort, jsonify, request as flask_request, send_file
 from flask_caching import Cache
 
-from config import ADMIN_SESSION_HOURS, GZ_FILE_PATH, SECRET_KEY, SESSION_COOKIE_SECURE
+from config import (
+    ADMIN_SESSION_HOURS,
+    APP_FEATURES,
+    APP_VERSION,
+    GZ_FILE_PATH,
+    SECRET_KEY,
+    SESSION_COOKIE_SECURE,
+)
 from core.aggregator import AggregatorUtils, register_refresh_callback
 from core.bilibili import BilibiliUtils
 from core.epg import XmlUtils
@@ -387,8 +394,10 @@ def create_app():
 
     @app.route("/health", methods=["GET"])
     def health_check():
-        """健康检查端点（无认证）"""
-        return jsonify({"status": "healthy"})
+        """健康检查端点（无认证）；带版本与功能清单，便于核对线上镜像是否为最新"""
+        return jsonify(
+            {"status": "healthy", "version": APP_VERSION, "features": APP_FEATURES}
+        )
 
     return app
 

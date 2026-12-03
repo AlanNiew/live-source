@@ -18,6 +18,13 @@ load_dotenv()
 # GMT+8 时区：所有日期/定时/EPG 时间戳均按此处理，不依赖容器时区
 GMT8 = datetime.timezone(datetime.timedelta(hours=8))
 
+# ---------------------------------------------------------------- 版本
+# 服务版本标识：/health 会返回，用于快速确认「线上跑的到底是哪一版镜像」
+# （浏览器页面比后端新时 API 会 404，页面表现为一直加载）
+APP_VERSION = os.environ.get("APP_VERSION", "2026.12.03-music")
+# 已上线的功能清单（/health 返回，便于确认部署是否包含音乐等新模块）
+APP_FEATURES = ["music", "bilibili", "admin", "custom"]
+
 # ---------------------------------------------------------------- 认证
 # API 令牌（弱默认值兜底，生产必须显式覆盖）
 API_TOKEN = os.environ.get("API_TOKEN", "hntv-secret-token-2025")

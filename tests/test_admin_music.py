@@ -179,6 +179,32 @@ class AdminMusicTest(unittest.TestCase):
         self.assertEqual(client.get("/api/admin/music/account").status_code, 401)
         self.assertEqual(client.get("/api/admin/music/playlists").status_code, 401)
 
+    def test_music_tables_self_heal(self):
+        """音乐表被删（老库升级/建表失败）：读接口自动补建，并在响应里报告状态"""
+        import sqlite3
+
+        conn = sqlite3.connect(db.ADMIN_DB_PATH)
+        conn.executescript("DROP TABLE music_account; DROP TABLE music_playlists;")
+        conn.commit()
+        conn.close()
+        self.assertFalse(db.music_schema_ready())
+
+        data = self.client.get("/api/admin/music/account").get_json()
+        self.assertTrue(data["music_tables_ready"])
+        self.assertTrue(db.music_schema_ready())
+        self.assertTrue(
+            self.client.get("/api/admin/music/playlists").get_json()[
+                "music_tables_ready"
+            ]
+        )
+
+    def test_health_reports_version_and_features(self):
+        """/health 带版本与功能清单：用于核对线上镜像是否包含音乐接口"""
+        data = self.client.get("/health").get_json()
+        self.assertEqual(data["status"], "healthy")
+        self.assertTrue(data["version"])
+        self.assertIn("music", data["features"])
+
 
 if __name__ == "__main__":
     unittest.main()

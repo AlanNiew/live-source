@@ -188,6 +188,24 @@ def db_ready():
         return False
 
 
+def music_schema_ready():
+    """音乐相关表是否已建（老库升级、只读卷导致 init_db 失败时会缺失）。
+
+    缺失时读接口会静默返回空列表，看起来像「配置丢了」，
+    因此后台页需要区分「确实没配」和「表不存在」。
+    """
+    try:
+        if not os.path.exists(ADMIN_DB_PATH):
+            return False
+        rows = _query(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('music_account','music_playlists')"
+        )
+        return len(rows) == 2
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------- 运行时设置
 
 

@@ -34,7 +34,8 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 ## 架构与运行关键点
 
 - `app.py` 路由：`/api/proxy`、`/api/generate-sign`（需 Bearer token）、`/api/live.m3u8`、`/api/live.xml`、`/api/live.xml.gz`、`/health`、`/api/bilibili/*`（`<room_id>/live.m3u8` 代理主清单、`<room_id>/seg/<path>` 分片反代、`<room_id>/status` 开播状态、`rooms` GET 列全部/POST 添加、`rooms/<room_id>` DELETE 删除，写操作需 Bearer token）、`/api/music/*`（歌单列表/详情/搜索/播放地址/歌词 + 歌单增删，POST/DELETE 需 Bearer token）、`/api/admin/*`（管理 API，session 鉴权，`ADMIN_PASSWORD` 空则整体 403）、`/admin/*`（管理页面，未登录 302 跳登录页）
-- **调度线程在导入时启动**：`main.py` 模块顶层调 `start_all()`，gunicorn 导入 `main:app` 即触发。因此 **`GUNICORN_WORKERS` 必须为 1**（`gunicorn.conf.py` 默认已是 1），否则 XML 更新/聚合刷新/健康检测重复执行、告警邮件重复轰炸
+- **调度线程在导入时启动**：`main.py` 模块顶层调 `start_all()`，gunicorn 导入 `main:app` 即触发。因此 **`GUNICORN_WORKERS` 必须为 1**（`gunicorn.conf.py` 默认已是 1），否则 XML 更新/聚合刷新/健康检测重复执行、告警邮件重复轰炸。worker 类型是 `gthread`（`GUNICORN_THREADS` 默认 8）：音乐/B 站等阻塞式上游调用只占一个线程，不会把管理页和播放列表请求全排在后面（sync 单 worker 时表现为页面一直「加载中」）；线程不改变进程数，定时任务仍唯一
+- `/health` 返回 `{status, version, features}`：部署后用 `curl /health` 核对 `features` 是否含 `music`，即可确认线上镜像是否为最新（旧镜像缺新接口时，管理页会一直「读取中」，前端现已提示「接口不存在 HTTP 404，后端版本过旧」）
 - **`gunicorn.conf.py` 不要开 `preload_app`**：preload 会在 master fork worker 时复制 daemon 线程，导致 worker 锁死（120s 超时被 SIGKILL，健康检测全超时）——踩过的坑，见 commit fd5d9ca
 - 三个后台 daemon 线程（`scheduling.py:start_all`）：XML 每日更新（每天 GMT+8 02:30 刷 EPG）、聚合刷新（**双频率**：公开源每 6h + 官方源每 2h）、健康监控（常规 10 分钟一轮 + 流探测 30 分钟一轮，状态翻转才发邮件）
 
@@ -87,6 +88,7 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 - 字段以实测为准（与 ge-whale-music 文档示例有出入）：歌曲对象封面是 `pic_url`、`duration` 是**秒**（float）；歌单详情封面是 `coverImgUrl`、列表接口返回 `coverUrl`、`music_id` 为数字（App 用 FlexibleStringSerializer 兼容）
 - 歌单唯一数据源是 `music_playlists` 表（`/admin/music` 维护）；首次启动 `migrate_legacy_playlists()` 导入旧静态配置/json；旧 POST/DELETE `/api/music/playlists`（Bearer token）仍兼容。`/api/music/playlists` 返回 `{playlists:[{id,name,coverUrl,trackCount,description,creator}]}`
 - 上游 100 次/分钟/IP 限流：本层加内存 TTL 缓存（search 300s / music 600s / playlist 600s / player 30s / lyrics 86400s，仅缓存成功，key 含账号 stamp，上限 500）。上游非 200 code 由路由转 502 带原因
+- 管理 API 自带表自愈：`/api/admin/music/*` 进入时检查 `music_account`/`music_playlists` 是否存在，缺失就重跑 `db.init_db()`（老库升级、只读卷导致启动建表失败时，读接口会静默返回空列表，看起来像配置全丢）。GET 响应带 `db_ready`/`music_tables_ready` 供页面提示
 
 ## 已知坑
 
