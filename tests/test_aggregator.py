@@ -406,5 +406,84 @@ class AggregatorSelectReachableTest(unittest.TestCase):
         )
 
 
+class AggregateOrderTest(unittest.TestCase):
+    """聚合输出强制固定排序：分组顺序 + 组内顺序（任何来源、任何轮次一致）"""
+
+    @staticmethod
+    def _ch(name, group, url="http://x/1.m3u8"):
+        return {"name": name, "url": url, "group_title": group, "tvg_name": name}
+
+    @staticmethod
+    def _names(m3u):
+        out = []
+        for line in m3u.splitlines():
+            if line.startswith("#EXTINF"):
+                out.append(line.split(",", 1)[1].strip())
+        return out
+
+    def test_cctv_sorted_by_channel_number(self):
+        """央视组内按频道号升序（5+ 紧随 5，4K 殿后），不受来源顺序影响"""
+        chans = [
+            self._ch(n, "央视")
+            for n in [
+                "CCTV-13 新闻",
+                "CCTV-1 综合",
+                "CCTV-5+ 体育赛事",
+                "CCTV-5 体育",
+                "CCTV-17 农业农村",
+                "CCTV-4K 超高清",
+                "CCTV-2 财经",
+            ]
+        ]
+        names = self._names(AggregatorUtils.aggregate_m3u([], chans))
+        self.assertEqual(
+            names,
+            [
+                "CCTV-1 综合",
+                "CCTV-2 财经",
+                "CCTV-5 体育",
+                "CCTV-5+ 体育赛事",
+                "CCTV-13 新闻",
+                "CCTV-17 农业农村",
+                "CCTV-4K 超高清",
+            ],
+        )
+
+    def test_satellite_curated_order_then_fallback_by_name(self):
+        """卫视组内按 SATELLITE_ORDER 名录排，名录外的按名称码点殿后"""
+        chans = [
+            self._ch("浙江卫视", "卫视"),
+            self._ch("湖南卫视", "卫视"),
+            self._ch("旅游卫视", "卫视"),  # 名录外
+            self._ch("东方卫视", "卫视"),
+        ]
+        names = self._names(AggregatorUtils.aggregate_m3u([], chans))
+        self.assertEqual(names, ["湖南卫视", "浙江卫视", "东方卫视", "旅游卫视"])
+
+    def test_hntv_group_keeps_official_order(self):
+        """河南卫视组保持官方接口传入顺序（稳定，不重排）"""
+        hntv = [
+            self._ch("民生频道", "河南卫视"),
+            self._ch("河南卫视", "河南卫视"),
+            self._ch("都市频道", "河南卫视"),
+        ]
+        names = self._names(AggregatorUtils.aggregate_m3u(hntv, []))
+        self.assertEqual(names, ["民生频道", "河南卫视", "都市频道"])
+
+    def test_group_order_always_hntv_cctv_sat_custom_bili(self):
+        """跨分组顺序恒定：河南卫视 -> 央视 -> 卫视 -> 自定义 -> B站直播"""
+        chans = [
+            self._ch("某B站频道", "B站直播"),
+            self._ch("CCTV-1 综合", "央视"),
+            self._ch("某自定义流", "自定义"),
+            self._ch("湖南卫视", "卫视"),
+            self._ch("河南卫视", "河南卫视"),
+        ]
+        names = self._names(AggregatorUtils.aggregate_m3u([chans[4]], chans[:4]))
+        self.assertEqual(
+            names, ["河南卫视", "CCTV-1 综合", "湖南卫视", "某自定义流", "某B站频道"]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

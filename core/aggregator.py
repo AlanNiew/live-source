@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ from config import (
     PUBLIC_BASE_URL,
     PUBLIC_CHANNELS_CACHE_PATH,
     PUBLIC_SELECT_PROBE_TRIES,
+    SATELLITE_ORDER,
     STREAM_CHECK_CONCURRENCY,
     STREAM_FAILURES_PATH,
     STREAM_FAIL_LIMIT,
@@ -266,6 +268,37 @@ class AggregatorUtils:
         return ranked
 
     @staticmethod
+    def channel_sort_rank(group_title, name):
+        """
+        频道组内固定排序值（强制规则：节目单顺序任何来源、任何轮次都一致）
+        - 央视：按频道号升序 CCTV-1..17（CCTV-5+ 紧随 CCTV-5），CCTV-4K 殿后；
+          解析不出的名称（改名覆盖等）兜底按名称码点排
+        - 卫视：config.SATELLITE_ORDER 名录优先（一线台在前），
+          名录外的按名称码点排在名录之后
+        - 河南卫视/自定义/B站直播：返回恒等值，稳定排序保持写入顺序
+          （官方接口顺序 / 管理库 sort_order / 配置顺序，本身就是稳定的）
+        :param group_title: 频道分组
+        :param name: 频道名（已过覆盖层，是最终显示名）
+        :return: (主序, 序号, 加号标记, 兜底名) 元组
+        """
+        if group_title == "央视":
+            # 数字后必须紧跟空白/加号/结尾，避免 "CCTV-4K 超高清" 被当成频道 4
+            match = re.match(r"^CCTV-(\d{1,2})(\+)?(?:\s|$)", name)
+            if match:
+                return (0, int(match.group(1)), 1 if match.group(2) else 0, "")
+            if name.upper().startswith("CCTV-4K"):
+                return (0, 99, 0, "")
+            return (1, 0, 0, name)
+        if group_title == "卫视":
+            try:
+                return (0, SATELLITE_ORDER.index(name), 0, "")
+            except ValueError:
+                return (1, 0, 0, name)
+        if group_title in (HNTV_GROUP_NAME, CUSTOM_GROUP_NAME, BILIBILI_GROUP_NAME):
+            return (0, 0, 0, "")
+        return (1, 0, 0, name)  # 未登记分组：按名称，保证确定性
+
+    @staticmethod
     def pick_best_public(public_channels):
         """
         公开源同台多来源择优（按地址质量、分辨率）
@@ -404,8 +437,16 @@ class AggregatorUtils:
             if ov.get("group_title"):
                 merged[key] = dict(merged[key], group_title=ov["group_title"])
 
-        # 分组顺序：河南卫视（hntv官方）-> 央视 -> 卫视 -> 自定义 -> B站直播，其余兜底
-        order.sort(key=lambda k: GROUP_ORDER.get(merged[k]["group_title"], 10))
+        # 分组顺序：河南卫视（hntv官方）-> 央视 -> 卫视 -> 自定义 -> B站直播，其余兜底；
+        # 组内顺序是强制固定规则（见 channel_sort_rank）：任何来源、任何轮次输出一致
+        order.sort(
+            key=lambda k: (
+                GROUP_ORDER.get(merged[k]["group_title"], 10),
+                AggregatorUtils.channel_sort_rank(
+                    merged[k]["group_title"], merged[k]["name"]
+                ),
+            )
+        )
 
         # 生成 m3u 文本
         m3u_content = "#EXTM3U\n\n"
