@@ -50,9 +50,10 @@ EMAIL_MODULE_PATH = os.path.join(BASE_DIR, "email", "send_assistant.py")
 # - hujingguang：卫视用电视台自有域名，但多为短时效防盗链签名
 # - wwb521：卫视大台齐全（cztv 阿里云/bestv 百视通/mgtv 芒果 CDN），
 #   实测公网可达率约 38%；走 jsdelivr CDN 拉取（raw.githubusercontent 国内不稳定）
-# 注：另评估过 Guovin/iptv-api（gd 分支，jsdelivr 396KB/1619 条目），
-# 在「名称归一化 + 探测择优」生效后它没有带来任何新增频道（57 -> 57），
-# 且地址多为境外 IP / migu token 代理，故不默认接入；需要时在管理后台「源管理」手动添加。
+# 注：另评估过 Guovin/iptv-api——旧输出链接（gd 分支 output/，jsdelivr 396KB/1619 条目）
+# 已于 2026-08-27 停更勿用；Pages 新地址 https://guovin.github.io/iptv-api/result.m3u
+# 实测可达但只有央视 18 个频道（多路备选，卫视 0 个），与现有三源高度重叠、无独家频道（57 -> 57），
+# 故不默认接入；需要冗余备选时在管理后台「源管理」手动添加，且必须用 Pages 新地址。
 PUBLIC_M3U_SOURCES = [
     "https://iptv-org.github.io/iptv/countries/cn.m3u",
     "https://raw.githubusercontent.com/hujingguang/ChinaIPTV/main/cnTV_AutoUpdate.m3u8",
