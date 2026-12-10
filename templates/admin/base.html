@@ -233,26 +233,45 @@ function btnLoading(btn, loading, loadingText = '处理中…') {
   }
 }
 
-/* 通用确认弹窗（替代 confirm()）：resolve true=确定 / false=取消 */
+/* 通用确认弹窗（替代 confirm()）：resolve true=确定 / false=取消
+   可选 onConfirm(async)：点确定后按钮转圈并执行，失败把原因写进弹窗且保持打开，
+   成功才关闭。确定按钮用 onclick 赋值（不是 addEventListener），重复调用不会叠加监听、
+   也不会出现「点了没反应」；无论成功失败都保证 Promise 一定被 resolve。 */
 let _confirmResolver = null;
-function confirmDialog({title = '确认操作', message, okText = '确定', danger = false}) {
+function settleConfirm(val) {
+  if (_confirmResolver) { const fn = _confirmResolver; _confirmResolver = null; fn(val); }
+}
+function confirmDialog({title = '确认操作', message, okText = '确定', danger = false, onConfirm = null}) {
+  const modalEl = document.getElementById('confirmModal');
+  const ok = document.getElementById('confirmOkBtn');
+  const msgEl = document.getElementById('confirmMessage');
   return new Promise(resolve => {
     _confirmResolver = resolve;
     document.getElementById('confirmTitle').textContent = title;
-    document.getElementById('confirmMessage').textContent = message;
-    const ok = document.getElementById('confirmOkBtn');
+    msgEl.textContent = message;
+    msgEl.classList.remove('text-danger');
     ok.textContent = okText;
     ok.className = `btn btn-sm ${danger ? 'btn-danger' : 'btn-primary'}`;
-    bootstrap.Modal.getOrCreateInstance('#confirmModal').show();
+    ok.onclick = async () => {
+      if (onConfirm) {
+        btnLoading(ok, true, '处理中…');
+        try {
+          await onConfirm();
+        } catch (err) {
+          btnLoading(ok, false);
+          msgEl.textContent = '操作失败：' + ((err && err.message) || '未知错误');
+          msgEl.classList.add('text-danger');
+          return;
+        }
+        btnLoading(ok, false);
+      }
+      bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+      settleConfirm(true);
+    };
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
   });
 }
-document.getElementById('confirmOkBtn').addEventListener('click', () => {
-  bootstrap.Modal.getInstance('#confirmModal').hide();
-  if (_confirmResolver) { _confirmResolver(true); _confirmResolver = null; }
-});
-document.getElementById('confirmModal').addEventListener('hidden.bs.modal', () => {
-  if (_confirmResolver) { _confirmResolver(false); _confirmResolver = null; }
-});
+document.getElementById('confirmModal').addEventListener('hidden.bs.modal', () => settleConfirm(false));
 
 /* 通用表单弹窗（替代 prompt()）：fields=[{key,label,type,value,placeholder,help}]，取消返回 null */
 let _formResolver = null;
@@ -275,19 +294,19 @@ function formDialog({title = '编辑', fields = [], submitText = '保存'}) {
       }
       return `<div class="mb-3">${control}${f.help ? `<div class="form-text">${esc(f.help)}</div>` : ''}</div>`;
     }).join('');
-    bootstrap.Modal.getOrCreateInstance('#formModal').show();
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('formModal')).show();
   });
 }
-document.getElementById('formOkBtn').addEventListener('click', () => {
+document.getElementById('formOkBtn').onclick = () => {
   const values = {};
   document.querySelectorAll('#formBody [id^="fd_"]').forEach(el => {
     values[el.id.slice(3)] = el.type === 'checkbox' ? el.checked : el.value;
   });
-  bootstrap.Modal.getInstance('#formModal').hide();
-  if (_formResolver) { _formResolver(values); _formResolver = null; }
-});
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('formModal')).hide();
+  if (_formResolver) { const fn = _formResolver; _formResolver = null; fn(values); }
+};
 document.getElementById('formModal').addEventListener('hidden.bs.modal', () => {
-  if (_formResolver) { _formResolver(null); _formResolver = null; }
+  if (_formResolver) { const fn = _formResolver; _formResolver = null; fn(null); }
 });
 
 /* 空状态行 */

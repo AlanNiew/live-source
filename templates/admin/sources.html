@@ -185,20 +185,24 @@ document.getElementById('refreshBtn').addEventListener('click', async () => {
   } catch (err) { toast(err.message, false); } finally { btnLoading(btn, false); }
 });
 
-document.getElementById('importBtn').addEventListener('click', async () => {
-  const ok = await confirmDialog({
+document.getElementById('importBtn').addEventListener('click', () => {
+  /* 导入在弹窗内执行：确定按钮转圈，失败原因直接显示在弹窗里（不再「点了没反应」） */
+  confirmDialog({
     title: '导入默认源',
     message: '把 config 默认源导入数据库？导入后可编辑/删除；B 站 uid 条目将解析房间号，解析失败会跳过。',
     okText: '导入',
+    onConfirm: async () => {
+      const data = await api('/api/admin/sources/import-defaults', 'POST');
+      const skipped = data.skipped || [];
+      if (!data.imported && !skipped.length) {
+        toast('默认源都已存在，无需导入');
+      } else {
+        toast(`已导入 ${data.imported} 个默认源`
+          + (skipped.length ? `，跳过 ${skipped.length} 个（${skipped.join('、')}）` : ''));
+      }
+      load();
+    },
   });
-  if (!ok) return;
-  try {
-    const data = await api('/api/admin/sources/import-defaults', 'POST');
-    const msg = `已导入 ${data.imported} 个默认源`
-      + (data.skipped.length ? `，跳过 ${data.skipped.length} 个（${data.skipped.join('、')}）` : '');
-    toast(msg);
-    load();
-  } catch (err) { toast(err.message, false); }
 });
 
 load();

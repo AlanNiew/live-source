@@ -90,6 +90,13 @@ def _require_admin():
     return None
 
 
+@admin_api.after_request
+def _no_store_api(resp):
+    """管理 API 一律不缓存：列表/状态必须是实时值，避免浏览器读到旧响应"""
+    resp.headers["Cache-Control"] = "no-store, must-revalidate"
+    return resp
+
+
 @admin_api.route("/login", methods=["POST"])
 def login():
     """POST {password} → set session['admin']（恒定时间比较 + 防爆破锁定）"""

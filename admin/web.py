@@ -24,6 +24,19 @@ def _require_login():
     return None
 
 
+@admin_web.after_request
+def _no_store(resp):
+    """后台页面含内联 JS：禁止浏览器缓存。
+
+    否则发布新版本后，用户浏览器可能继续用旧页面调用新接口（或反之），
+    表现为「按钮点了没反应」「页面一直加载中」这类难查的假故障。
+    """
+    resp.headers["Cache-Control"] = "no-store, must-revalidate"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
+
+
 @admin_web.route("/login")
 def login_page():
     """登录页：已登录跳仪表盘；未启用时仅展示提示不渲染表单"""
