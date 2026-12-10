@@ -252,7 +252,12 @@ class AggregatorUtils:
         ranked = {}
         for ch in public_channels:
             key = SourceUtils.normalize_name(ch["name"])
-            ranked.setdefault(key, []).append(
+            bucket = ranked.setdefault(key, [])
+            # 多源同一地址（如 vbskycn 直连与 jsdelivr 镜像内容完全相同）只保留
+            # 一份，避免探测择优把有限的尝试次数浪费在重复地址上
+            if any(c[0]["url"] == ch["url"] for c in bucket):
+                continue
+            bucket.append(
                 (ch, SourceUtils.score_url(ch["url"]), ch.get("_resolution", 0))
             )
         # 地址质量优先，其次分辨率；同分保持源内原始顺序（稳定）

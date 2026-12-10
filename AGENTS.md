@@ -44,7 +44,7 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 `xml_data/` 目录，全部 `os.makedirs(... exist_ok=True)` 自动创建：
 
 - `live.xml` / `live.xml.gz`：EPG 数据，**每天仅 02:30 刷新一次**。`/api/live.xml` 直接读缓存文件（优先 gz）；`/api/live.xml.gz` 文件不存在才现场生成
-- `aggregated.m3u`：多源聚合结果（hntv 官方 + 3 个公开源）；`/api/live.m3u8` 读它，无缓存才触发首次生成。**官方源每 2h 刷新（签名有效期约 4h），公开源每 6h 刷新（含探测过滤）**
+- `aggregated.m3u`：多源聚合结果（hntv 官方 + 5 个公开源）；`/api/live.m3u8` 读它，无缓存才触发首次生成。**官方源每 2h 刷新（签名有效期约 4h），公开源每 6h 刷新（含探测过滤）**
 - `public_channels.json`：公开源过滤+探测后的频道缓存（官方源刷新（2h）时复用，避免频繁拉公开源）
 - `stream_failures.json`：聚合探测的跨轮失败记录（连续两轮失败才丢弃频道）
 - `bilibili_rooms.json`：B 站 uid→room_id 的解析结果磁盘缓存（**不是**频道列表；流地址签名约 4h 过期，内存另有 30 分钟 TTL）
@@ -54,20 +54,20 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 
 ## 聚合逻辑（core/sources.py + core/aggregator.py）
 
-- `PUBLIC_M3U_SOURCES` 三个公开源（iptv-org / hujingguang / wwb521-jsdelivr）；`filter_and_translate` 只保留央视开路频道（`CCTV_NAME_MAP`）+ 含"卫视"的频道，其余全过滤；CCTV 名称先经 `cctv_std_name` 归一化（`CCTV5`/`CCTV5+`/`CCTV4K`/`中央电视台13套` 等变体都能识别，不在白名单的频道仍丢弃）
+- `PUBLIC_M3U_SOURCES` 五个公开源（iptv-org / hujingguang / wwb521-jsdelivr / vbskycn 直连 / vbskycn-jsdelivr 镜像）；`filter_and_translate` 只保留央视开路频道（`CCTV_NAME_MAP`）+ 含"卫视"的频道，其余全过滤；CCTV 名称先经 `cctv_std_name` 归一化（`CCTV5`/`CCTV5+`/`CCTV4K`/`中央电视台13套` 等变体都能识别，不在白名单的频道仍丢弃）
 - 同名多来源按地址质量择优：无签名域名(3) > 公网IP/签名域名(2) > 疑似运营商内网 IP(1)（`score_url` / `CARRIER_IP_PREFIXES`），再比分辨率；`112./120./218.` 前缀含公网可达 CDN，已从内网前缀剔除
-- **探测择优**（`rank_public` + `choose_reachable`）：同台多路候选按上述规则排序后逐路探测，最多试 `PUBLIC_SELECT_PROBE_TRIES`（默认 3）路，首个可达即用；全部不可达才回退静态最优。只按静态评分选会让「首选地址已失效、备选还能播」的频道整台丢失（实测三源合并 170 条候选中 14 台如此，CCTV-5/5+ 曾长期缺台）
+- **探测择优**（`rank_public` + `choose_reachable`）：同台多路候选按上述规则排序后逐路探测（同 URL 先去重，镜像源不浪费探测次数），最多试 `PUBLIC_SELECT_PROBE_TRIES`（默认 3）路，首个可达即用；全部不可达才回退静态最优。只按静态评分选会让「首选地址已失效、备选还能播」的频道整台丢失（实测三源合并 170 条候选中 14 台如此，CCTV-5/5+ 曾长期缺台）
 - 实测收益（2026-12，同一份三源数据）：旧逻辑产出 43 个公开频道（央视 11 + 卫视 32），新逻辑 57 个（央视 19 全量 + 卫视 38）；另有候选源 Guovin/iptv-api 实测**零新增**，故未接入（旧 gd/output 链接已停更勿用；Pages 新地址 https://guovin.github.io/iptv-api/result.m3u 可达但仅央视 18 个、与现有源高度重叠，需冗余备选时手动添加）
 - hntv 官方频道优先级最高，公开源只补充官方没有的频道；分组输出顺序固定 河南卫视 -> 央视 -> 卫视 -> 自定义 -> B站直播
 - **自定义流**（sources 表 type=custom，外部工具转流如抖音，见 `DOUYIN_LIVE.md`）：不参与探测，按名去重补充进聚合，分组「自定义」
-- **聚合时探测过滤**（`prepare_public_channels` 阶段）：公开源频道宽松探测（200/206/403 可达），连续两轮失败才丢弃；hntv 官方源永不探测；失败记录跨轮持久化；过滤后的公开频道缓存到 `public_channels.json` 供官方源高频刷新复用
+- **聚合时探测过滤**（`prepare_public_channels` 阶段）：公开源频道宽松探测（200/206/403 可达；200/206 还要求响应不是网页/JSON——200+text/html 落地页属假可达，`probing.py` 会拦），连续两轮失败才丢弃；hntv 官方源永不探测；失败记录跨轮持久化；过滤后的公开频道缓存到 `public_channels.json` 供官方源高频刷新复用
 - **聚合互斥锁 + 首请求降级**：`_aggregate_lock` 保证同一时刻只有一个完整聚合；启动窗口期无缓存且后台聚合进行中时，`/api/live.m3u8` 秒级降级返回官方源列表（不重复全量聚合、不阻塞），后台完成自动切回完整列表
 
 ## 监控告警（monitoring/）
 
 - 默认自检地址 `localhost:5002`（monitor 跑在容器内部，用 gunicorn 监听端口；宿主机映射端口 `15002` 在容器内连不上）。若未来加 nginx 反代，需设 `MONITOR_HEALTH_URL` 等环境变量指向反代入口
 - `MIN_CHANNEL_COUNT=30`：正常聚合约 70 频道，若公开源全挂只剩 hntv 约 15，会触发告警
-- 常规检测 10 分钟一轮（health/m3u 列表/epg）；**低频全量流探测**每 30 分钟并发探测列表里所有流（GET+Range 读少量字节，200/206 算可达），独立状态机
+- 常规检测 10 分钟一轮（health/m3u 列表/epg）；**低频全量流探测**每 30 分钟并发探测列表里所有流（GET+Range 读少量字节，200/206 算可达，网页/JSON 响应不算——同 probing.py 的假可达甄别），独立状态机
 - **分组分级阈值**：河南卫视 90% / 央视 80% / 卫视 20%（`GROUP_HEALTH_RATIOS`）；邮件告警只看重要组（`ALERT_GROUPS`），卫视不达标仅日志展示；聚合列表拉取失败视为系统性故障仍告警
 - **检测时段**：仅 GMT+8 8:00-24:00 检测，0:00-7:59 两个循环都休眠到下一个 8:00（`_window_wait_seconds`，按 GMT+8 判断，不依赖容器时区）
 - 邮件模板在 `templates/email_alert.html`（占位符填充，`monitoring/alerts.py:build_html`）

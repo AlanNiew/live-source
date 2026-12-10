@@ -391,6 +391,20 @@ class AggregatorSelectReachableTest(unittest.TestCase):
             ],
         )
 
+    def test_rank_public_dedups_same_url(self):
+        """多源同一地址（镜像/重复行）只保留一份，不浪费探测次数"""
+        ranked = AggregatorUtils.rank_public(
+            [
+                {"name": "浙江卫视", "url": "http://a.cztv.com/1.m3u8"},
+                {"name": "浙江卫视", "url": "http://a.cztv.com/1.m3u8"},
+                {"name": "浙江卫视", "url": "http://b.cztv.com/2.m3u8"},
+            ]
+        )
+        self.assertEqual(
+            [c[0]["url"] for c in ranked["浙江卫视"]],
+            ["http://a.cztv.com/1.m3u8", "http://b.cztv.com/2.m3u8"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

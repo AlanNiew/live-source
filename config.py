@@ -21,7 +21,7 @@ GMT8 = datetime.timezone(datetime.timedelta(hours=8))
 # ---------------------------------------------------------------- 版本
 # 服务版本标识：/health 会返回，用于快速确认「线上跑的到底是哪一版镜像」
 # （浏览器页面比后端新时 API 会 404，页面表现为一直加载）
-APP_VERSION = os.environ.get("APP_VERSION", "2026.12.03-music")
+APP_VERSION = os.environ.get("APP_VERSION", "2026.12.10-iptv")
 # 已上线的功能清单（/health 返回，便于确认部署是否包含音乐等新模块）
 APP_FEATURES = ["music", "bilibili", "admin", "custom"]
 
@@ -45,11 +45,16 @@ EMAIL_TEMPLATE_PATH = os.path.join(BASE_DIR, "templates", "email_alert.html")
 EMAIL_MODULE_PATH = os.path.join(BASE_DIR, "email", "send_assistant.py")
 
 # ---------------------------------------------------------------- 聚合
-# 公开 m3u 源列表（三个源互补）：
+# 公开 m3u 源列表（五个源互补）：
 # - iptv-org：央视全（17个），但卫视多为运营商内网IP，公网可达性差
 # - hujingguang：卫视用电视台自有域名，但多为短时效防盗链签名
 # - wwb521：卫视大台齐全（cztv 阿里云/bestv 百视通/mgtv 芒果 CDN），
 #   实测公网可达率约 38%；走 jsdelivr CDN 拉取（raw.githubusercontent 国内不稳定）
+# - vbskycn：每天 ~6h 自动更新、国内自有域名直连；实测（2026-12-10）经本项目过滤
+#   产出 22 个去重频道（19 卫视为主），全量探测 16/22 真流可达，
+#   不可达者由两轮淘汰自动丢弃；CCTV 主流台基本没有，价值在卫视补充。
+#   直连域名有间歇抖动（SSL EOF，重试 1~2 次即恢复），故直连与 jsdelivr 镜像
+#   双路互补；rank_public 会把两路的同 URL 频道去重，不浪费探测次数
 # 注：另评估过 Guovin/iptv-api——旧输出链接（gd 分支 output/，jsdelivr 396KB/1619 条目）
 # 已于 2026-08-27 停更勿用；Pages 新地址 https://guovin.github.io/iptv-api/result.m3u
 # 实测可达但只有央视 18 个频道（多路备选，卫视 0 个），与现有三源高度重叠、无独家频道（57 -> 57），
@@ -58,6 +63,8 @@ PUBLIC_M3U_SOURCES = [
     "https://iptv-org.github.io/iptv/countries/cn.m3u",
     "https://raw.githubusercontent.com/hujingguang/ChinaIPTV/main/cnTV_AutoUpdate.m3u8",
     "https://cdn.jsdelivr.net/gh/wwb521/live@main/tv.m3u",
+    "https://live.zbds.top/tv/iptv4.m3u",
+    "https://cdn.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u",
 ]
 
 # 同台多来源择优时，静态评分最高的地址不可达则继续试下一路（最多 N 路）；
