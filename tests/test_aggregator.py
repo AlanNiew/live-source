@@ -1,11 +1,12 @@
 """聚合测试：两轮淘汰语义、官方源跳过、403 宽松、失败记录读写与裁剪"""
+
 import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
-from config import XML_DATA_DIR
+from config import PUBLIC_SELECT_PROBE_TRIES, XML_DATA_DIR
 from core.aggregator import AggregatorUtils
 from core.sources import SourceUtils
 
@@ -16,14 +17,21 @@ class AggregatorFilterTest(unittest.TestCase):
     def setUp(self):
         # 隔离失败记录文件
         self.tmp_dir = tempfile.mkdtemp()
-        self.fail_path = os.path.join(self.tmp_dir, 'failures.json')
+        self.fail_path = os.path.join(self.tmp_dir, "failures.json")
         patcher_load = mock.patch.object(
-            AggregatorUtils, '_load_failures',
-            side_effect=lambda: json.load(open(self.fail_path, encoding='utf-8'))
-            if os.path.exists(self.fail_path) else {})
+            AggregatorUtils,
+            "_load_failures",
+            side_effect=lambda: json.load(open(self.fail_path, encoding="utf-8"))
+            if os.path.exists(self.fail_path)
+            else {},
+        )
         patcher_save = mock.patch.object(
-            AggregatorUtils, '_save_failures',
-            side_effect=lambda f: json.dump(f, open(self.fail_path, 'w', encoding='utf-8')))
+            AggregatorUtils,
+            "_save_failures",
+            side_effect=lambda f: json.dump(
+                f, open(self.fail_path, "w", encoding="utf-8")
+            ),
+        )
         patcher_load.start()
         patcher_save.start()
         self.addCleanup(patcher_load.stop)
@@ -35,69 +43,83 @@ class AggregatorFilterTest(unittest.TestCase):
         def fake_probe(url, accept_403=False, user_agent=None):
             return self.results.get(url, True)
 
-        patcher_probe = mock.patch('core.aggregator.probe_stream', side_effect=fake_probe)
+        patcher_probe = mock.patch(
+            "core.aggregator.probe_stream", side_effect=fake_probe
+        )
         self.probe_mock = patcher_probe.start()
         self.addCleanup(patcher_probe.stop)
 
     def _build(self):
         """公开频道列表（新签名：filter_unreachable 只接收公开频道）"""
         return [
-            {'name': 'CCTV-1 综合', 'url': 'http://good/cctv1.m3u8', 'group_title': '央视'},
-            {'name': '北京卫视', 'url': 'http://bad/bjws.m3u8', 'group_title': '卫视'},
+            {
+                "name": "CCTV-1 综合",
+                "url": "http://good/cctv1.m3u8",
+                "group_title": "央视",
+            },
+            {"name": "北京卫视", "url": "http://bad/bjws.m3u8", "group_title": "卫视"},
         ]
 
     def test_first_fail_kept(self):
         """第一轮失败：保留，失败计数=1"""
         channels = self._build()
-        self.results = {'http://bad/bjws.m3u8': False}
+        self.results = {"http://bad/bjws.m3u8": False}
         self.probe_mock.reset_mock()
         kept = AggregatorUtils.filter_unreachable(channels)
         self.assertEqual(len(kept), 2, "第一轮失败应保留")
-        rec = json.load(open(self.fail_path, encoding='utf-8'))
-        self.assertEqual(rec.get('http://bad/bjws.m3u8'), 1)
+        rec = json.load(open(self.fail_path, encoding="utf-8"))
+        self.assertEqual(rec.get("http://bad/bjws.m3u8"), 1)
         probed_urls = [c.args[0] for c in self.probe_mock.call_args_list]
-        self.assertIn('http://bad/bjws.m3u8', probed_urls)
+        self.assertIn("http://bad/bjws.m3u8", probed_urls)
 
     def test_second_fail_dropped(self):
         """连续两轮失败：丢弃（预置第一轮失败计数=1）"""
-        json.dump({'http://bad/bjws.m3u8': 1}, open(self.fail_path, 'w', encoding='utf-8'))
+        json.dump(
+            {"http://bad/bjws.m3u8": 1}, open(self.fail_path, "w", encoding="utf-8")
+        )
         channels = self._build()
-        self.results = {'http://bad/bjws.m3u8': False}
+        self.results = {"http://bad/bjws.m3u8": False}
         kept = AggregatorUtils.filter_unreachable(channels)
-        self.assertEqual([c['name'] for c in kept], ['CCTV-1 综合'])
-        rec = json.load(open(self.fail_path, encoding='utf-8'))
-        self.assertEqual(rec.get('http://bad/bjws.m3u8'), 2)
+        self.assertEqual([c["name"] for c in kept], ["CCTV-1 综合"])
+        rec = json.load(open(self.fail_path, encoding="utf-8"))
+        self.assertEqual(rec.get("http://bad/bjws.m3u8"), 2)
 
     def test_recover_clears_count(self):
         """恢复可达：保留并清空计数"""
-        json.dump({'http://bad/bjws.m3u8': 1}, open(self.fail_path, 'w', encoding='utf-8'))
+        json.dump(
+            {"http://bad/bjws.m3u8": 1}, open(self.fail_path, "w", encoding="utf-8")
+        )
         channels = self._build()
-        self.results = {'http://bad/bjws.m3u8': True}
+        self.results = {"http://bad/bjws.m3u8": True}
         kept = AggregatorUtils.filter_unreachable(channels)
         self.assertEqual(len(kept), 2)
-        rec = json.load(open(self.fail_path, encoding='utf-8'))
-        self.assertNotIn('http://bad/bjws.m3u8', rec)
+        rec = json.load(open(self.fail_path, encoding="utf-8"))
+        self.assertNotIn("http://bad/bjws.m3u8", rec)
 
     def test_stale_record_pruned(self):
         """源里不再出现的 URL 失败记录被裁剪"""
-        json.dump({'http://old/gone.m3u8': 2}, open(self.fail_path, 'w', encoding='utf-8'))
+        json.dump(
+            {"http://old/gone.m3u8": 2}, open(self.fail_path, "w", encoding="utf-8")
+        )
         channels = self._build()
-        self.results = {'http://bad/bjws.m3u8': True}
+        self.results = {"http://bad/bjws.m3u8": True}
         AggregatorUtils.filter_unreachable(channels)
-        rec = json.load(open(self.fail_path, encoding='utf-8'))
-        self.assertNotIn('http://old/gone.m3u8', rec)
+        rec = json.load(open(self.fail_path, encoding="utf-8"))
+        self.assertNotIn("http://old/gone.m3u8", rec)
 
     def test_db_stream_fail_limit_override(self):
         """stream_fail_limit 动态读取：DB=1 时第一轮失败即丢弃"""
-        with mock.patch('admin.db.ADMIN_DB_PATH',
-                        os.path.join(tempfile.mkdtemp(), 't.db')) as _:
+        with mock.patch(
+            "admin.db.ADMIN_DB_PATH", os.path.join(tempfile.mkdtemp(), "t.db")
+        ) as _:
             from admin import db as admin_db
+
             admin_db.init_db()
-            admin_db.set_setting('stream_fail_limit', '1')
+            admin_db.set_setting("stream_fail_limit", "1")
             channels = self._build()
-            self.results = {'http://bad/bjws.m3u8': False}
+            self.results = {"http://bad/bjws.m3u8": False}
             kept = AggregatorUtils.filter_unreachable(channels)
-        self.assertEqual([c['name'] for c in kept], ['CCTV-1 综合'])
+        self.assertEqual([c["name"] for c in kept], ["CCTV-1 综合"])
 
 
 class AggregateLockTest(unittest.TestCase):
@@ -114,7 +136,7 @@ class AggregateLockTest(unittest.TestCase):
         """锁被占用时 get_aggregated_m3u 立即返回 None，不重复执行"""
         AggregatorUtils._aggregate_lock.acquire()
         try:
-            with mock.patch.object(AggregatorUtils, '_get_aggregated_m3u_locked') as m:
+            with mock.patch.object(AggregatorUtils, "_get_aggregated_m3u_locked") as m:
                 self.assertIsNone(AggregatorUtils.get_aggregated_m3u())
                 m.assert_not_called()
         finally:
@@ -122,8 +144,11 @@ class AggregateLockTest(unittest.TestCase):
 
     def test_get_aggregated_releases_lock_on_exception(self):
         """内部实现抛异常时锁必须释放，且返回 None"""
-        with mock.patch.object(AggregatorUtils, '_get_aggregated_m3u_locked',
-                               side_effect=RuntimeError('boom')):
+        with mock.patch.object(
+            AggregatorUtils,
+            "_get_aggregated_m3u_locked",
+            side_effect=RuntimeError("boom"),
+        ):
             self.assertIsNone(AggregatorUtils.get_aggregated_m3u())
         # 锁应已释放，可再次获取
         self.assertTrue(AggregatorUtils._aggregate_lock.acquire(blocking=False))
@@ -133,10 +158,15 @@ class AggregateLockTest(unittest.TestCase):
         """无缓存且后台聚合进行中（锁被占）：load 降级返回官方源列表，不阻塞（正式模式）"""
         AggregatorUtils._aggregate_lock.acquire()
         try:
-            with mock.patch('core.aggregator.BILIBILI_ONLY_MODE', False), \
-                 mock.patch('core.aggregator.os.path.exists', return_value=False), \
-                 mock.patch.object(AggregatorUtils, 'get_hntv_only_m3u',
-                                   return_value="#EXTM3U\n# 降级测试\n"):
+            with (
+                mock.patch("core.aggregator.BILIBILI_ONLY_MODE", False),
+                mock.patch("core.aggregator.os.path.exists", return_value=False),
+                mock.patch.object(
+                    AggregatorUtils,
+                    "get_hntv_only_m3u",
+                    return_value="#EXTM3U\n# 降级测试\n",
+                ),
+            ):
                 content = AggregatorUtils.load_aggregated_m3u()
             self.assertEqual(content, "#EXTM3U\n# 降级测试\n")
         finally:
@@ -144,9 +174,14 @@ class AggregateLockTest(unittest.TestCase):
 
     def test_load_full_aggregate_when_idle(self):
         """无缓存且无聚合在跑：现场完整聚合"""
-        with mock.patch('core.aggregator.os.path.exists', return_value=False), \
-             mock.patch.object(AggregatorUtils, 'get_aggregated_m3u',
-                               return_value="#EXTM3U\n# 完整聚合\n"):
+        with (
+            mock.patch("core.aggregator.os.path.exists", return_value=False),
+            mock.patch.object(
+                AggregatorUtils,
+                "get_aggregated_m3u",
+                return_value="#EXTM3U\n# 完整聚合\n",
+            ),
+        ):
             content = AggregatorUtils.load_aggregated_m3u()
         self.assertEqual(content, "#EXTM3U\n# 完整聚合\n")
 
@@ -156,45 +191,64 @@ class RefreshCallbackTest(unittest.TestCase):
 
     def setUp(self):
         # 隔离管理库（未初始化路径 → 关键事件落库静默失败），避免污染真实 admin.db
-        self.db_patcher = mock.patch('admin.db.ADMIN_DB_PATH',
-                                     os.path.join(tempfile.mkdtemp(), 'uninit.db'))
+        self.db_patcher = mock.patch(
+            "admin.db.ADMIN_DB_PATH", os.path.join(tempfile.mkdtemp(), "uninit.db")
+        )
         self.db_patcher.start()
         self.addCleanup(self.db_patcher.stop)
 
     def tearDown(self):
         import core.aggregator as agg
+
         agg._refresh_callbacks.clear()
 
     def test_callback_fired_after_full_aggregation(self):
         """_get_aggregated_m3u_locked 成功落盘后回调触发一次"""
         import core.aggregator as agg
+
         calls = []
         agg.register_refresh_callback(lambda: calls.append(1))
-        with mock.patch('core.aggregator.BILIBILI_ONLY_MODE', False), \
-             mock.patch.object(AggregatorUtils, 'fetch_hntv_channels', return_value=[]), \
-             mock.patch.object(AggregatorUtils, 'prepare_public_channels', return_value=[]), \
-             mock.patch.object(AggregatorUtils, '_save_public_channels'), \
-             mock.patch.object(AggregatorUtils, 'fetch_bilibili_channels', return_value=[]), \
-             mock.patch('core.aggregator.atomic_write_text'):
+        with (
+            mock.patch("core.aggregator.BILIBILI_ONLY_MODE", False),
+            mock.patch.object(AggregatorUtils, "fetch_hntv_channels", return_value=[]),
+            mock.patch.object(
+                AggregatorUtils, "prepare_public_channels", return_value=[]
+            ),
+            mock.patch.object(AggregatorUtils, "_save_public_channels"),
+            mock.patch.object(
+                AggregatorUtils, "fetch_bilibili_channels", return_value=[]
+            ),
+            mock.patch("core.aggregator.atomic_write_text"),
+        ):
             AggregatorUtils._get_aggregated_m3u_locked()
         self.assertEqual(calls, [1])
 
     def test_callback_exception_does_not_break_aggregation(self):
         """回调抛异常：吞掉，不影响聚合返回"""
         import core.aggregator as agg
-        agg.register_refresh_callback(lambda: (_ for _ in ()).throw(RuntimeError('boom')))
-        with mock.patch('core.aggregator.BILIBILI_ONLY_MODE', False), \
-             mock.patch.object(AggregatorUtils, 'fetch_hntv_channels', return_value=[]), \
-             mock.patch.object(AggregatorUtils, 'prepare_public_channels', return_value=[]), \
-             mock.patch.object(AggregatorUtils, '_save_public_channels'), \
-             mock.patch.object(AggregatorUtils, 'fetch_bilibili_channels', return_value=[]), \
-             mock.patch('core.aggregator.atomic_write_text'):
+
+        agg.register_refresh_callback(
+            lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        )
+        with (
+            mock.patch("core.aggregator.BILIBILI_ONLY_MODE", False),
+            mock.patch.object(AggregatorUtils, "fetch_hntv_channels", return_value=[]),
+            mock.patch.object(
+                AggregatorUtils, "prepare_public_channels", return_value=[]
+            ),
+            mock.patch.object(AggregatorUtils, "_save_public_channels"),
+            mock.patch.object(
+                AggregatorUtils, "fetch_bilibili_channels", return_value=[]
+            ),
+            mock.patch("core.aggregator.atomic_write_text"),
+        ):
             content = AggregatorUtils._get_aggregated_m3u_locked()
-        self.assertIn('#EXTM3U', content)
+        self.assertIn("#EXTM3U", content)
 
 
 class SourceUtilsTest(unittest.TestCase):
     """公开源解析/评分/过滤逻辑测试"""
+
     def test_parse_m3u_with_line_suffix(self):
         """多线路后缀（$ 线路标记 / ; 备选地址）清洗"""
         m3u = (
@@ -205,27 +259,138 @@ class SourceUtilsTest(unittest.TestCase):
             "http://b.com/2.m3u8;http://c.com/backup.m3u8\n"
         )
         channels = SourceUtils.parse_m3u_channels(m3u)
-        self.assertEqual(channels[0]['url'], "http://a.com/1.m3u8")
-        self.assertEqual(channels[1]['url'], "http://b.com/2.m3u8")
+        self.assertEqual(channels[0]["url"], "http://a.com/1.m3u8")
+        self.assertEqual(channels[1]["url"], "http://b.com/2.m3u8")
 
     def test_score_url_signed_domain_penalty(self):
         """带时效签名的域名源降 1 分"""
         self.assertEqual(SourceUtils.score_url("http://ali-m-l.cztv.com/1.m3u8"), 3)
-        self.assertEqual(SourceUtils.score_url("http://zwebl02.cztv.com/1.m3u8?auth_key=abc"), 2)
+        self.assertEqual(
+            SourceUtils.score_url("http://zwebl02.cztv.com/1.m3u8?auth_key=abc"), 2
+        )
         self.assertEqual(SourceUtils.score_url("http://8.138.7.223/tv/hxws.m3u8"), 2)
-        self.assertEqual(SourceUtils.score_url("http://39.134.115.163:8080/PLTV/1.m3u8"), 1)
+        self.assertEqual(
+            SourceUtils.score_url("http://39.134.115.163:8080/PLTV/1.m3u8"), 1
+        )
 
     def test_filter_and_translate(self):
         """只保留央视开路 + 卫视，并中文化"""
         channels = [
-            {'name': 'CCTV-1 (1080p)', 'tvg_name': 'CCTV1', 'group_title': '央视', 'url': 'u1'},
-            {'name': 'BRTV 北京卫视', 'tvg_name': 'BRTV', 'group_title': '卫视', 'url': 'u2'},
-            {'name': 'CNBC', 'tvg_name': 'CNBC', 'group_title': '财经', 'url': 'u3'},
+            {
+                "name": "CCTV-1 (1080p)",
+                "tvg_name": "CCTV1",
+                "group_title": "央视",
+                "url": "u1",
+            },
+            {
+                "name": "BRTV 北京卫视",
+                "tvg_name": "BRTV",
+                "group_title": "卫视",
+                "url": "u2",
+            },
+            {"name": "CNBC", "tvg_name": "CNBC", "group_title": "财经", "url": "u3"},
         ]
         result = SourceUtils.filter_and_translate(channels)
-        self.assertEqual([c['name'] for c in result], ['CCTV-1 综合', '北京卫视'])
-        self.assertEqual(result[1]['group_title'], '卫视')
+        self.assertEqual([c["name"] for c in result], ["CCTV-1 综合", "北京卫视"])
+        self.assertEqual(result[1]["group_title"], "卫视")
+
+    def test_cctv_name_variants_normalized(self):
+        """各公开源的 CCTV 变体写法（无横杠/加号/4K/中文）都要能认出来"""
+        self.assertEqual(SourceUtils.cctv_std_name("CCTV3"), "CCTV-3")
+        self.assertEqual(SourceUtils.cctv_std_name("CCTV5+"), "CCTV-5+")
+        self.assertEqual(SourceUtils.cctv_std_name("CCTV-5+ 体育赛事"), "CCTV-5+")
+        self.assertEqual(SourceUtils.cctv_std_name("CCTV4K"), "CCTV-4K")
+        self.assertEqual(SourceUtils.cctv_std_name("CCTV4K 超高清"), "CCTV-4K")
+        self.assertEqual(SourceUtils.cctv_std_name("cctv1综合HD"), "CCTV-1")
+        self.assertEqual(SourceUtils.cctv_std_name("中央电视台13套"), "CCTV-13")
+        # 未收录频道/非央视台
+        self.assertIsNone(SourceUtils.cctv_std_name("CCTV-8K"))
+        self.assertIsNone(SourceUtils.cctv_std_name("BRTV 北京卫视"))
+
+        channels = [
+            {"name": "CCTV3", "tvg_name": "CCTV3", "group_title": "央视", "url": "u1"},
+            {
+                "name": "CCTV13 新闻",
+                "tvg_name": "CCTV13",
+                "group_title": "央视",
+                "url": "u2",
+            },
+        ]
+        result = SourceUtils.filter_and_translate(channels)
+        self.assertEqual([c["name"] for c in result], ["CCTV-3 综艺", "CCTV-13 新闻"])
+        self.assertEqual([c["group_title"] for c in result], ["央视", "央视"])
 
 
-if __name__ == '__main__':
+class AggregatorSelectReachableTest(unittest.TestCase):
+    """同台多来源探测择优：首选挂了要换备选，全挂回退静态最优"""
+
+    @staticmethod
+    def _ranked(urls):
+        """构造 rank_public 形态的候选列表（分数递减，模拟静态排序）"""
+        return {
+            "CCTV-5 体育": [
+                ({"name": "CCTV-5 体育", "url": u}, 3 - i, 1080)
+                for i, u in enumerate(urls)
+            ]
+        }
+
+    def test_pick_backup_when_primary_dead(self):
+        ranked = self._ranked(["http://a/1.m3u8", "http://b/2.m3u8"])
+        probed = []
+
+        def probe(url):
+            probed.append(url)
+            return url == "http://b/2.m3u8"
+
+        chosen = AggregatorUtils.choose_reachable(ranked, probe=probe)
+        self.assertEqual(chosen["CCTV-5 体育"][0]["url"], "http://b/2.m3u8")
+        self.assertEqual(probed, ["http://a/1.m3u8", "http://b/2.m3u8"])
+
+    def test_fallback_to_static_best_when_all_dead(self):
+        ranked = self._ranked(["http://a/1.m3u8", "http://b/2.m3u8"])
+        chosen = AggregatorUtils.choose_reachable(ranked, probe=lambda url: False)
+        self.assertEqual(chosen["CCTV-5 体育"][0]["url"], "http://a/1.m3u8")
+
+    def test_probe_tries_limited(self):
+        """最多试 PUBLIC_SELECT_PROBE_TRIES 路，不能把候选全探一遍"""
+        urls = [f"http://h{i}/x.m3u8" for i in range(6)]
+        ranked = self._ranked(urls)
+        probed = []
+        AggregatorUtils.choose_reachable(
+            ranked, probe=lambda u: probed.append(u) or False
+        )
+        self.assertEqual(len(probed), PUBLIC_SELECT_PROBE_TRIES)
+
+    def test_rank_public_orders_by_score_then_resolution(self):
+        ranked = AggregatorUtils.rank_public(
+            [
+                {
+                    "name": "CCTV-5 体育",
+                    "url": "http://39.134.1.1/a.m3u8",
+                    "_resolution": 2160,
+                },  # 内网 IP
+                {
+                    "name": "CCTV-5 体育",
+                    "url": "http://cdn.a.com/b.m3u8",
+                    "_resolution": 720,
+                },  # 域名
+                {
+                    "name": "CCTV-5 体育",
+                    "url": "http://39.134.1.1/c.m3u8",
+                    "_resolution": 1080,
+                },
+            ]
+        )
+        urls = [c[0]["url"] for c in ranked["CCTV-5 体育"]]
+        self.assertEqual(
+            urls,
+            [
+                "http://cdn.a.com/b.m3u8",
+                "http://39.134.1.1/a.m3u8",
+                "http://39.134.1.1/c.m3u8",
+            ],
+        )
+
+
+if __name__ == "__main__":
     unittest.main()

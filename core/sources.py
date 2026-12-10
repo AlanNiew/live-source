@@ -1,13 +1,19 @@
 """公开源处理：m3u 拉取/解析、地址质量评分、频道过滤与中文化"""
+
 import re
 
 import requests
 
-from config import (CARRIER_IP_PREFIXES, CCTV_NAME_MAP, DEFAULT_GROUP_NAME,
-                    PUBLIC_M3U_SOURCES, SIGN_PARAM_PAT)
+from config import (
+    CARRIER_IP_PREFIXES,
+    CCTV_NAME_MAP,
+    DEFAULT_GROUP_NAME,
+    PUBLIC_M3U_SOURCES,
+    SIGN_PARAM_PAT,
+)
 from core.logger import get_logger
 
-_logger = get_logger('sources')
+_logger = get_logger("sources")
 
 
 class SourceUtils:
@@ -41,6 +47,7 @@ class SourceUtils:
         """
         try:
             from admin import db
+
             if db.db_ready():
                 urls = db.get_enabled_public_urls()
                 if urls:
@@ -104,7 +111,7 @@ class SourceUtils:
         for line, url in SourceUtils.iter_m3u_entries(m3u_text):
             # 清洗多线路后缀：`$` 后是线路标记（tvbox 语法）、`;` 分隔备选地址，
             # 都只保留第一路，避免把整串当 URL 请求 404
-            url = url.split('$')[0].split(';')[0].strip()
+            url = url.split("$")[0].split(";")[0].strip()
 
             # 解析 tvg-name / group-title 属性
             tvg_name = ""
@@ -117,12 +124,14 @@ class SourceUtils:
             # 频道名取 EXTINF 行末尾逗号后的部分
             name = line.split(",")[-1].strip()
 
-            channels.append({
-                "name": name,
-                "tvg_name": tvg_name or name,
-                "group_title": group_title,
-                "url": url,
-            })
+            channels.append(
+                {
+                    "name": name,
+                    "tvg_name": tvg_name or name,
+                    "group_title": group_title,
+                    "url": url,
+                }
+            )
 
         return channels
 
@@ -133,7 +142,7 @@ class SourceUtils:
         :param name: 频道名（如 "CCTV-1 (1080p)"）
         :return: 分辨率高度数值（1080）；无法识别返回 0
         """
-        match = re.search(r'\((\d+)[piK]', name)
+        match = re.search(r"\((\d+)[piK]", name)
         return int(match.group(1)) if match else 0
 
     @staticmethod
@@ -143,12 +152,12 @@ class SourceUtils:
         :param url: 流地址
         :return: 质量分（无签名域名=3 > 公网IP/签名域名=2 > 疑似内网IP=1 > 其他=0）
         """
-        match = re.match(r'https?://([^\[/:]+)', url)
+        match = re.match(r"https?://([^\[/:]+)", url)
         if not match:
             return 0
         host = match.group(1)
         # 域名（含子域）通常指向 CDN/电视台官网，公网可达性最好
-        if not re.match(r'\d+\.\d+\.\d+\.\d+$', host):
+        if not re.match(r"\d+\.\d+\.\d+\.\d+$", host):
             score = 3
             # 带时效签名的域名源（cztv auth_key / jxtvcn token 等）会过期，降 1 分，
             # 让同台无签名源（如 wwb521 的 CDN 源）胜出
@@ -161,6 +170,37 @@ class SourceUtils:
         # 其他公网 IP
         return 2
 
+    # CCTV 名称归一化：各公开源写法五花八门（CCTV-5 / CCTV5 / CCTV5+ / CCTV4K / CCTV-1 HD / 中央电视台1套）
+    _CCTV_KEY_RE = re.compile(r"^CCTV-?(\d{1,2})(\+|PLUS)?(4K|UHD|K)?")
+    _CCTV_QUALITY_RE = re.compile(
+        r"(超高清|高清|超清|标清|蓝光|HDR|HEVC|H265|H264|FHD|SD)$"
+    )
+
+    @staticmethod
+    def cctv_std_name(raw):
+        """
+        把公开源里的各种 CCTV 写法归一成 CCTV_NAME_MAP 的标准 key
+        :param raw: 原始频道名，如 "CCTV5+"、"CCTV-4K 超高清"、"中央电视台13套"
+        :return: 标准 key（如 "CCTV-5+"），认不出或不在白名单内返回 None
+        """
+        name = re.sub(r"\s*\(\d+[piK]+.*\)\s*$", "", raw).strip()
+        # 中文前缀 + 全角加号统一成英文写法，再去掉空白/下划线，便于正则匹配
+        name = re.sub(r"^(央视|中央(电视台)?)", "CCTV", name)
+        name = name.upper().replace("＋", "+")
+        name = re.sub(r"[\s_]+", "", name)
+        # 去掉尾部的画质/编码后缀，如 "CCTV5+HD"、"CCTV1超高清"
+        name = SourceUtils._CCTV_QUALITY_RE.sub("", name)
+        m = SourceUtils._CCTV_KEY_RE.match(name)
+        if not m:
+            return None
+        num, plus, ultra = m.group(1), m.group(2), m.group(3)
+        if ultra:
+            # 4K/UHD 写法统一到 CCTV-4K；8K 等未收录频道由下面的白名单挡掉
+            key = "CCTV-4K" if ultra in ("4K", "UHD") else f"CCTV-{num}K"
+        else:
+            key = f"CCTV-{num}{'+' if plus else ''}"
+        return key if key in CCTV_NAME_MAP else None
+
     @staticmethod
     def filter_and_translate(channels):
         """
@@ -172,8 +212,8 @@ class SourceUtils:
         for ch in channels:
             raw = ch["name"]
 
-            # 1. CCTV 开路频道：匹配 CCTV_NAME_MAP 的 key（去掉分辨率后缀后比对）
-            bare = re.sub(r'\s*\(\d+[piK]+.*\)\s*$', '', raw).strip()
+            # 1. CCTV 开路频道：各种写法先归一化，再匹配 CCTV_NAME_MAP
+            bare = SourceUtils.cctv_std_name(raw)
             if bare in CCTV_NAME_MAP:
                 # 记录原始分辨率，供去重时选最高清；再用中文标准名替换显示名
                 ch["_resolution"] = SourceUtils.extract_resolution(raw)
@@ -188,7 +228,7 @@ class SourceUtils:
                 # 记录原始分辨率（如 "河南卫视 (2160p)" -> 2160）
                 ch["_resolution"] = SourceUtils.extract_resolution(raw)
                 # BRTV 北京卫视 这种带英文前缀的，去掉前缀只留中文部分
-                cn_part = re.search(r'([\u4e00-\u9fa5]+卫视)', raw)
+                cn_part = re.search(r"([\u4e00-\u9fa5]+卫视)", raw)
                 if cn_part:
                     ch["name"] = cn_part.group(1)
                     ch["tvg_name"] = cn_part.group(1)
@@ -198,7 +238,9 @@ class SourceUtils:
 
             # 3. 其余全部过滤（地方台/英文台/付费频道/国际版等）
 
-        _logger.info(f"过滤+中文化：{len(channels)} 个 -> 保留 {len(result)} 个（央视+卫视）")
+        _logger.info(
+            f"过滤+中文化：{len(channels)} 个 -> 保留 {len(result)} 个（央视+卫视）"
+        )
         return result
 
     @staticmethod
@@ -210,5 +252,5 @@ class SourceUtils:
         """
         normalized = name.strip()
         # 去掉尾部分辨率后缀，如 "河南卫视 (2160p)" -> "河南卫视"
-        normalized = re.sub(r'\s*\(\d+[piK]+.*\)\s*$', '', normalized)
+        normalized = re.sub(r"\s*\(\d+[piK]+.*\)\s*$", "", normalized)
         return normalized.strip()

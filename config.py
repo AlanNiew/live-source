@@ -50,11 +50,20 @@ EMAIL_MODULE_PATH = os.path.join(BASE_DIR, "email", "send_assistant.py")
 # - hujingguang：卫视用电视台自有域名，但多为短时效防盗链签名
 # - wwb521：卫视大台齐全（cztv 阿里云/bestv 百视通/mgtv 芒果 CDN），
 #   实测公网可达率约 38%；走 jsdelivr CDN 拉取（raw.githubusercontent 国内不稳定）
+# 注：另评估过 Guovin/iptv-api（gd 分支，jsdelivr 396KB/1619 条目），
+# 在「名称归一化 + 探测择优」生效后它没有带来任何新增频道（57 -> 57），
+# 且地址多为境外 IP / migu token 代理，故不默认接入；需要时在管理后台「源管理」手动添加。
 PUBLIC_M3U_SOURCES = [
     "https://iptv-org.github.io/iptv/countries/cn.m3u",
     "https://raw.githubusercontent.com/hujingguang/ChinaIPTV/main/cnTV_AutoUpdate.m3u8",
     "https://cdn.jsdelivr.net/gh/wwb521/live@main/tv.m3u",
 ]
+
+# 同台多来源择优时，静态评分最高的地址不可达则继续试下一路（最多 N 路）；
+# 全部不可达才退回静态最优，交给 filter_unreachable 的两轮淘汰兜底。
+# 实测（2026-12）三源合并后 170 条候选里有 14 台「首选地址已失效、备选还能播」，
+# 只按地址评分选会让这些频道整台消失（CCTV-5/5+ 就是因此长期缺台）。
+PUBLIC_SELECT_PROBE_TRIES = 3
 
 # 聚合刷新间隔（秒）——公开源部分每 6 小时刷新一次（含探测过滤）
 AGGREGATE_REFRESH_INTERVAL = 6 * 60 * 60

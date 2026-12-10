@@ -1,15 +1,29 @@
 """聚合编排：多源合并去重择优、探测过滤、缓存落盘、跨轮失败记录"""
+
 import json
 import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from config import (AGGREGATED_M3U_PATH, BILIBILI_GROUP_NAME, BILIBILI_ONLY_MODE,
-                    BILIBILI_ROOMS, CHANNEL_OVERRIDE_CACHE_TTL, CUSTOM_GROUP_NAME,
-                    FILTER_UNREACHABLE, GROUP_ORDER, HNTV_GROUP_NAME, PUBLIC_BASE_URL,
-                    PUBLIC_CHANNELS_CACHE_PATH, STREAM_CHECK_CONCURRENCY,
-                    STREAM_FAILURES_PATH, STREAM_FAIL_LIMIT, STREAM_PROBE_UA_LOOSE)
+from config import (
+    AGGREGATED_M3U_PATH,
+    BILIBILI_GROUP_NAME,
+    BILIBILI_ONLY_MODE,
+    BILIBILI_ROOMS,
+    CHANNEL_OVERRIDE_CACHE_TTL,
+    CUSTOM_GROUP_NAME,
+    FILTER_UNREACHABLE,
+    GROUP_ORDER,
+    HNTV_GROUP_NAME,
+    PUBLIC_BASE_URL,
+    PUBLIC_CHANNELS_CACHE_PATH,
+    PUBLIC_SELECT_PROBE_TRIES,
+    STREAM_CHECK_CONCURRENCY,
+    STREAM_FAILURES_PATH,
+    STREAM_FAIL_LIMIT,
+    STREAM_PROBE_UA_LOOSE,
+)
 from core.atomic_io import atomic_write_text
 from core.bilibili import BilibiliUtils
 from core.hntv_client import ApiUtils
@@ -17,7 +31,7 @@ from core.logger import get_logger
 from core.probing import probe_stream
 from core.sources import SourceUtils
 
-_logger = get_logger('aggregator')
+_logger = get_logger("aggregator")
 
 
 def _log(msg):
@@ -50,6 +64,7 @@ def _fire_refresh_callbacks():
         except Exception:
             pass
 
+
 # 频道覆盖层内存缓存（管理后台配置的禁用/改分组/改名）：
 # {channel_key: {enabled, display_name, group_title}}，TTL 见 CHANNEL_OVERRIDE_CACHE_TTL。
 # 聚合与频道列表共享；查询失败回退空 dict（不阻断聚合）
@@ -62,7 +77,10 @@ def _get_channel_overrides():
     if now >= _override_cache["expire"]:
         try:
             from admin import db
-            _override_cache["data"] = db.get_channel_overrides() if db.db_ready() else {}
+
+            _override_cache["data"] = (
+                db.get_channel_overrides() if db.db_ready() else {}
+            )
         except Exception:
             _override_cache["data"] = {}
         _override_cache["expire"] = now + CHANNEL_OVERRIDE_CACHE_TTL
@@ -84,9 +102,9 @@ class AggregatorUtils:
         :param item: 官方接口返回的单个频道 dict
         :return: 聚合频道 dict（无可用流地址返回 None）
         """
-        name = item.get('name', 'Unknown')
-        cid = item.get('cid')
-        streams = item.get('video_streams') or item.get('streams', [])
+        name = item.get("name", "Unknown")
+        cid = item.get("cid")
+        streams = item.get("video_streams") or item.get("streams", [])
         if not streams:
             return None
         # 数据层只保留原始 cid；tvg-id 的显示值（str(cid) 兜底 name 或直拼）由各输出点决定
@@ -126,20 +144,23 @@ class AggregatorUtils:
         调度线程布局在启动时按 env 定死，本开关只影响聚合轮次内容
         """
         from admin import db
-        return db.get_effective_bool('bilibili_only_mode', BILIBILI_ONLY_MODE)
+
+        return db.get_effective_bool("bilibili_only_mode", BILIBILI_ONLY_MODE)
 
     @staticmethod
     def _stream_fail_limit():
         """聚合探测连续失败轮数：DB 设置优先，config 兜底"""
         from admin import db
-        return db.get_effective_int('stream_fail_limit', STREAM_FAIL_LIMIT)
+
+        return db.get_effective_int("stream_fail_limit", STREAM_FAIL_LIMIT)
 
     @staticmethod
     def _public_base_url():
         """本服务对外基础地址（B 站频道 URL 生成用）：DB 设置优先，config/env 兜底。
         可在管理后台「设置」页改，无需重启"""
         from admin import db
-        return db.get_effective_str('public_base_url', PUBLIC_BASE_URL)
+
+        return db.get_effective_str("public_base_url", PUBLIC_BASE_URL)
 
     @staticmethod
     def _get_bilibili_static_rooms():
@@ -150,6 +171,7 @@ class AggregatorUtils:
         """
         try:
             from admin import db
+
             if db.db_ready():
                 rooms = db.get_enabled_bilibili_rooms()
                 if rooms:
@@ -176,17 +198,21 @@ class AggregatorUtils:
             if room_id is None or room_id in seen:
                 continue
             seen.add(room_id)
-            result.append({"name": item["name"], "room_id": room_id, "source": "static"})
+            result.append(
+                {"name": item["name"], "room_id": room_id, "source": "static"}
+            )
 
         for item in BilibiliUtils.load_custom_rooms():
             room_id = item.get("room_id")
             if room_id is not None and room_id not in seen:
                 seen.add(room_id)
-                result.append({
-                    "name": item.get("name") or f"房间{room_id}",
-                    "room_id": room_id,
-                    "source": "custom",
-                })
+                result.append(
+                    {
+                        "name": item.get("name") or f"房间{room_id}",
+                        "room_id": room_id,
+                        "source": "custom",
+                    }
+                )
         return result
 
     @staticmethod
@@ -205,14 +231,34 @@ class AggregatorUtils:
             if not BilibiliUtils.is_live(room_id):
                 _log(f"B站直播跳过（未开播）: {name} (room={room_id})")
                 continue
-            channels.append({
-                "name": name,
-                "url": f"{AggregatorUtils._public_base_url().rstrip('/')}/api/bilibili/{room_id}/live.m3u8",
-                "group_title": BILIBILI_GROUP_NAME,
-                "tvg_name": name,
-            })
+            channels.append(
+                {
+                    "name": name,
+                    "url": f"{AggregatorUtils._public_base_url().rstrip('/')}/api/bilibili/{room_id}/live.m3u8",
+                    "group_title": BILIBILI_GROUP_NAME,
+                    "tvg_name": name,
+                }
+            )
             _log(f"B站直播已加入: {name} (room={room_id})")
         return channels
+
+    @staticmethod
+    def rank_public(public_channels):
+        """
+        公开源同台多来源排序（按地址质量、分辨率降序），保留全部备选地址
+        :param public_channels: 已过滤+中文化的公开源频道
+        :return: key -> [(频道, 地址质量分, 分辨率), ...] 的 dict（同台多路候选）
+        """
+        ranked = {}
+        for ch in public_channels:
+            key = SourceUtils.normalize_name(ch["name"])
+            ranked.setdefault(key, []).append(
+                (ch, SourceUtils.score_url(ch["url"]), ch.get("_resolution", 0))
+            )
+        # 地址质量优先，其次分辨率；同分保持源内原始顺序（稳定）
+        for cands in ranked.values():
+            cands.sort(key=lambda item: (item[1], item[2]), reverse=True)
+        return ranked
 
     @staticmethod
     def pick_best_public(public_channels):
@@ -221,19 +267,45 @@ class AggregatorUtils:
         :param public_channels: 已过滤+中文化的公开源频道
         :return: key -> (频道, 地址质量分, 分辨率) 的 dict
         """
-        public_best = {}
-        for ch in public_channels:
-            key = SourceUtils.normalize_name(ch["name"])
-            score = SourceUtils.score_url(ch["url"])
-            res = ch.get("_resolution", 0)
-            if key not in public_best:
-                public_best[key] = (ch, score, res)
-            else:
-                _ch, old_score, old_res = public_best[key]
-                # 地址质量更高，或质量相同但分辨率更高，则替换
-                if score > old_score or (score == old_score and res > old_res):
-                    public_best[key] = (ch, score, res)
-        return public_best
+        return {
+            key: cands[0]
+            for key, cands in AggregatorUtils.rank_public(public_channels).items()
+        }
+
+    @staticmethod
+    def choose_reachable(ranked, probe=None):
+        """
+        同台多来源时优先选「实测可达」的地址：
+        按评分依次探测，最多试 PUBLIC_SELECT_PROBE_TRIES 路，首个可达即选；
+        全部不可达则退回静态最优（交给 filter_unreachable 的两轮淘汰兜底）。
+        :param ranked: rank_public 的结果
+        :param probe: 探测函数（测试可注入），默认真实探测
+        :return: key -> (频道, 地址质量分, 分辨率) 的 dict
+        """
+        probe = probe or (
+            lambda url: probe_stream(
+                url, accept_403=True, user_agent=STREAM_PROBE_UA_LOOSE
+            )
+        )
+        tries = max(1, PUBLIC_SELECT_PROBE_TRIES)
+        keys = list(ranked)
+
+        def pick(key):
+            cands = ranked[key][:tries]
+            for idx, cand in enumerate(cands):
+                if probe(cand[0]["url"]):
+                    if idx > 0:
+                        _log(
+                            f"公开源择优切换: {key} 首选地址不可达，改用第 {idx + 1} 路"
+                        )
+                    return cand
+            # 全不可达：回退静态最优，保留跨轮失败计数由 filter_unreachable 处理
+            return cands[0]
+
+        # 频道间并发探测（每个频道内部仍按评分顺序串行，命中即停）
+        with ThreadPoolExecutor(max_workers=STREAM_CHECK_CONCURRENCY) as ex:
+            chosen = list(ex.map(pick, keys))
+        return dict(zip(keys, chosen))
 
     @staticmethod
     def _get_custom_channels():
@@ -245,20 +317,26 @@ class AggregatorUtils:
         """
         try:
             from admin import db
+
             if db.db_ready():
                 return [
-                    {'name': r['name'], 'url': r['url'],
-                     'group_title': CUSTOM_GROUP_NAME, 'tvg_name': r['name']}
-                    for r in db.get_sources('custom')
-                    if r['enabled'] and r['url']
+                    {
+                        "name": r["name"],
+                        "url": r["url"],
+                        "group_title": CUSTOM_GROUP_NAME,
+                        "tvg_name": r["name"],
+                    }
+                    for r in db.get_sources("custom")
+                    if r["enabled"] and r["url"]
                 ]
         except Exception:
             pass
         return []
 
     @staticmethod
-    def aggregate_m3u(hntv_channels, public_channels, bilibili_channels=None,
-                      custom_channels=None):
+    def aggregate_m3u(
+        hntv_channels, public_channels, bilibili_channels=None, custom_channels=None
+    ):
         """
         合并 hntv 官方频道、公开源频道、自定义流频道与 B 站直播频道：
         - 按频道名去重，hntv 官方源优先（同名保留官方地址）
@@ -336,13 +414,15 @@ class AggregatorUtils:
             m3u_content += (
                 f'#EXTINF:-1 tvg-id="{tvg_id}" tvg-name="{tvg_id}" '
                 f'group-title="{ch["group_title"]}",{ch["name"]}\n'
-                f'{ch["url"]}\n\n'
+                f"{ch['url']}\n\n"
             )
 
-        _log(f"聚合完成：hntv {len(hntv_channels)} 个 + 公开补充 "
-              f"{len(merged) - len(hntv_channels) - len(bilibili_channels) - len(custom_channels)} 个 + "
-              f"自定义 {len(custom_channels)} 个 + B站直播 {len(bilibili_channels)} 个 = "
-              f"共 {len(merged)} 个频道")
+        _log(
+            f"聚合完成：hntv {len(hntv_channels)} 个 + 公开补充 "
+            f"{len(merged) - len(hntv_channels) - len(bilibili_channels) - len(custom_channels)} 个 + "
+            f"自定义 {len(custom_channels)} 个 + B站直播 {len(bilibili_channels)} 个 = "
+            f"共 {len(merged)} 个频道"
+        )
         return m3u_content
 
     # ------------------------------------------------------------ 探测过滤
@@ -352,7 +432,7 @@ class AggregatorUtils:
         """读取跨轮失败记录 {url: 连续失败次数}；文件不存在或损坏返回空 dict"""
         try:
             if os.path.exists(STREAM_FAILURES_PATH):
-                with open(STREAM_FAILURES_PATH, 'r', encoding='utf-8') as f:
+                with open(STREAM_FAILURES_PATH, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     return data if isinstance(data, dict) else {}
         except Exception as e:
@@ -363,7 +443,9 @@ class AggregatorUtils:
     def _save_failures(failures):
         """保存失败记录（原子写入）"""
         try:
-            atomic_write_text(STREAM_FAILURES_PATH, json.dumps(failures, ensure_ascii=False, indent=2))
+            atomic_write_text(
+                STREAM_FAILURES_PATH, json.dumps(failures, ensure_ascii=False, indent=2)
+            )
         except Exception as e:
             _log(f"保存失败记录出错: {str(e)}")
 
@@ -387,11 +469,15 @@ class AggregatorUtils:
         # 并发探测（宽松判定：403 也算可达；用聚合专用 UA 保持历史行为）
         results = {}
         with ThreadPoolExecutor(max_workers=STREAM_CHECK_CONCURRENCY) as executor:
-            for url, ok in zip(urls,
-                               executor.map(
-                                   lambda u: probe_stream(u, accept_403=True,
-                                                         user_agent=STREAM_PROBE_UA_LOOSE),
-                                   urls)):
+            for url, ok in zip(
+                urls,
+                executor.map(
+                    lambda u: probe_stream(
+                        u, accept_403=True, user_agent=STREAM_PROBE_UA_LOOSE
+                    ),
+                    urls,
+                ),
+            ):
                 results[url] = ok
 
         kept = []
@@ -424,13 +510,14 @@ class AggregatorUtils:
     @staticmethod
     def prepare_public_channels():
         """
-        准备公开源频道：拉源 -> 过滤中文化 -> 同台择优 -> 探测过滤
+        准备公开源频道：拉源 -> 过滤中文化 -> 同台排序 -> 探测择优 -> 探测过滤
         :return: 过滤后的公开频道 dict 列表
         """
         public_channels = SourceUtils.fetch_all_public_channels()
         public_channels = SourceUtils.filter_and_translate(public_channels)
-        # 同台择优（每台一个），再探测过滤
-        best = AggregatorUtils.pick_best_public(public_channels)
+        # 同台多路候选按质量排序，再逐路探测选出「真的能播」的那一条
+        ranked = AggregatorUtils.rank_public(public_channels)
+        best = AggregatorUtils.choose_reachable(ranked)
         best_list = [ch for ch, _score, _res in best.values()]
         return AggregatorUtils.filter_unreachable(best_list)
 
@@ -438,8 +525,10 @@ class AggregatorUtils:
     def _save_public_channels(channels):
         """保存公开源频道缓存（官方源高频刷新时复用，原子写入）"""
         try:
-            atomic_write_text(PUBLIC_CHANNELS_CACHE_PATH,
-                              json.dumps(channels, ensure_ascii=False, indent=2))
+            atomic_write_text(
+                PUBLIC_CHANNELS_CACHE_PATH,
+                json.dumps(channels, ensure_ascii=False, indent=2),
+            )
         except Exception as e:
             _log(f"保存公开源缓存出错: {str(e)}")
 
@@ -451,7 +540,7 @@ class AggregatorUtils:
         """
         try:
             if os.path.exists(PUBLIC_CHANNELS_CACHE_PATH):
-                with open(PUBLIC_CHANNELS_CACHE_PATH, 'r', encoding='utf-8') as f:
+                with open(PUBLIC_CHANNELS_CACHE_PATH, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     return data if isinstance(data, list) else None
         except Exception as e:
@@ -489,8 +578,11 @@ class AggregatorUtils:
             if _refresh_pending:
                 return
             _refresh_pending = True
-        worker = threading.Thread(target=AggregatorUtils._async_refresh_worker,
-                                  daemon=True, name='聚合-手动刷新')
+        worker = threading.Thread(
+            target=AggregatorUtils._async_refresh_worker,
+            daemon=True,
+            name="聚合-手动刷新",
+        )
         worker.start()
 
     @staticmethod
@@ -516,7 +608,9 @@ class AggregatorUtils:
             # B 站测试模式：跳过 hntv 官方源与公开源拉取，只收集 B 站直播频道
             # （频繁重启测试时避免拉公开源+探测 70 频道拖慢启动）
             if AggregatorUtils.is_bilibili_only_mode():
-                _log("测试模式（bilibili_only_mode）：跳过 hntv/公开源，仅聚合 B 站直播")
+                _log(
+                    "测试模式（bilibili_only_mode）：跳过 hntv/公开源，仅聚合 B 站直播"
+                )
                 hntv_channels = []
                 public_channels = []
             else:
@@ -535,16 +629,23 @@ class AggregatorUtils:
 
             # 5. 合并生成 m3u 并落盘（原子写入）
             m3u_content = AggregatorUtils.aggregate_m3u(
-                hntv_channels, public_channels, bilibili_channels,
-                custom_channels=custom_channels)
+                hntv_channels,
+                public_channels,
+                bilibili_channels,
+                custom_channels=custom_channels,
+            )
             atomic_write_text(AGGREGATED_M3U_PATH, m3u_content)
             _log(f"聚合结果已保存到 {AGGREGATED_M3U_PATH}")
             _fire_refresh_callbacks()
             # 关键事件入库（管理页日志可查）
             try:
                 from admin import db
-                db.record_event('INFO', 'aggregator',
-                                f"聚合完成: 共 {m3u_content.count('#EXTINF')} 个频道已保存")
+
+                db.record_event(
+                    "INFO",
+                    "aggregator",
+                    f"聚合完成: 共 {m3u_content.count('#EXTINF')} 个频道已保存",
+                )
             except Exception:
                 pass
 
@@ -594,18 +695,27 @@ class AggregatorUtils:
             bilibili_channels = AggregatorUtils.fetch_bilibili_channels()
             custom_channels = AggregatorUtils._get_custom_channels()
             m3u_content = AggregatorUtils.aggregate_m3u(
-                hntv_channels, public_channels, bilibili_channels,
-                custom_channels=custom_channels)
+                hntv_channels,
+                public_channels,
+                bilibili_channels,
+                custom_channels=custom_channels,
+            )
             atomic_write_text(AGGREGATED_M3U_PATH, m3u_content)
-            _log(f"官方源刷新完成，已更新 {AGGREGATED_M3U_PATH}"
-                  f"（hntv {len(hntv_channels)} 个 + 公开 {len(public_channels)} 个 + "
-                  f"自定义 {len(custom_channels)} 个 + B站直播 {len(bilibili_channels)} 个）")
+            _log(
+                f"官方源刷新完成，已更新 {AGGREGATED_M3U_PATH}"
+                f"（hntv {len(hntv_channels)} 个 + 公开 {len(public_channels)} 个 + "
+                f"自定义 {len(custom_channels)} 个 + B站直播 {len(bilibili_channels)} 个）"
+            )
             _fire_refresh_callbacks()
             # 关键事件入库（管理页日志可查）
             try:
                 from admin import db
-                db.record_event('INFO', 'aggregator',
-                                f"官方源刷新完成: 共 {m3u_content.count('#EXTINF')} 个频道")
+
+                db.record_event(
+                    "INFO",
+                    "aggregator",
+                    f"官方源刷新完成: 共 {m3u_content.count('#EXTINF')} 个频道",
+                )
             except Exception:
                 pass
             return m3u_content
@@ -624,7 +734,7 @@ class AggregatorUtils:
         """
         try:
             if os.path.exists(AGGREGATED_M3U_PATH):
-                with open(AGGREGATED_M3U_PATH, 'r', encoding='utf-8') as f:
+                with open(AGGREGATED_M3U_PATH, "r", encoding="utf-8") as f:
                     return f.read()
             # 不存在则生成
             _log("聚合缓存文件不存在，触发首次生成")
@@ -634,8 +744,10 @@ class AggregatorUtils:
             # 聚合失败或被占用（后台聚合进行中）→ 降级保证有内容返回：
             # 测试模式返回 B 站列表（不碰 hntv/公开源），正式模式返回 hntv 官方源
             bili_only = AggregatorUtils.is_bilibili_only_mode()
-            _log("聚合不可用（生成失败或进行中），降级返回 "
-                  + ("B站直播" if bili_only else "hntv 官方源"))
+            _log(
+                "聚合不可用（生成失败或进行中），降级返回 "
+                + ("B站直播" if bili_only else "hntv 官方源")
+            )
             if bili_only:
                 return AggregatorUtils.get_bilibili_only_m3u()
             return AggregatorUtils.get_hntv_only_m3u()
@@ -653,7 +765,7 @@ class AggregatorUtils:
             m3u_content += (
                 f'#EXTINF:-1 tvg-id="{ch["name"]}" tvg-name="{ch["name"]}" '
                 f'group-title="{ch["group_title"]}",{ch["name"]}\n'
-                f'{ch["url"]}\n\n'
+                f"{ch['url']}\n\n"
             )
         return m3u_content
 
@@ -675,7 +787,7 @@ class AggregatorUtils:
                     m3u_content += (
                         f'#EXTINF:-1 tvg-id="{ch["cid"]}" tvg-name="{ch["name"]}" '
                         f'group-title="{HNTV_GROUP_NAME}",{ch["name"]}\n'
-                        f'{ch["url"]}\n\n'
+                        f"{ch['url']}\n\n"
                     )
 
         return m3u_content

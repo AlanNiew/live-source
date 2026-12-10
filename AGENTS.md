@@ -54,8 +54,10 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 
 ## 聚合逻辑（core/sources.py + core/aggregator.py）
 
-- `PUBLIC_M3U_SOURCES` 三个公开源（iptv-org / hujingguang / wwb521-jsdelivr）；`filter_and_translate` 只保留央视开路频道（`CCTV_NAME_MAP`）+ 含"卫视"的频道，其余全过滤
+- `PUBLIC_M3U_SOURCES` 三个公开源（iptv-org / hujingguang / wwb521-jsdelivr）；`filter_and_translate` 只保留央视开路频道（`CCTV_NAME_MAP`）+ 含"卫视"的频道，其余全过滤；CCTV 名称先经 `cctv_std_name` 归一化（`CCTV5`/`CCTV5+`/`CCTV4K`/`中央电视台13套` 等变体都能识别，不在白名单的频道仍丢弃）
 - 同名多来源按地址质量择优：无签名域名(3) > 公网IP/签名域名(2) > 疑似运营商内网 IP(1)（`score_url` / `CARRIER_IP_PREFIXES`），再比分辨率；`112./120./218.` 前缀含公网可达 CDN，已从内网前缀剔除
+- **探测择优**（`rank_public` + `choose_reachable`）：同台多路候选按上述规则排序后逐路探测，最多试 `PUBLIC_SELECT_PROBE_TRIES`（默认 3）路，首个可达即用；全部不可达才回退静态最优。只按静态评分选会让「首选地址已失效、备选还能播」的频道整台丢失（实测三源合并 170 条候选中 14 台如此，CCTV-5/5+ 曾长期缺台）
+- 实测收益（2026-12，同一份三源数据）：旧逻辑产出 43 个公开频道（央视 11 + 卫视 32），新逻辑 57 个（央视 19 全量 + 卫视 38）；另有候选源 Guovin/iptv-api 实测**零新增**，故未接入
 - hntv 官方频道优先级最高，公开源只补充官方没有的频道；分组输出顺序固定 河南卫视 -> 央视 -> 卫视 -> 自定义 -> B站直播
 - **自定义流**（sources 表 type=custom，外部工具转流如抖音，见 `DOUYIN_LIVE.md`）：不参与探测，按名去重补充进聚合，分组「自定义」
 - **聚合时探测过滤**（`prepare_public_channels` 阶段）：公开源频道宽松探测（200/206/403 可达），连续两轮失败才丢弃；hntv 官方源永不探测；失败记录跨轮持久化；过滤后的公开频道缓存到 `public_channels.json` 供官方源高频刷新复用
