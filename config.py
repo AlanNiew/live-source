@@ -21,7 +21,7 @@ GMT8 = datetime.timezone(datetime.timedelta(hours=8))
 # ---------------------------------------------------------------- 版本
 # 服务版本标识：/health 会返回，用于快速确认「线上跑的到底是哪一版镜像」
 # （浏览器页面比后端新时 API 会 404，页面表现为一直加载）
-APP_VERSION = os.environ.get("APP_VERSION", "2026.12.10-iptv")
+APP_VERSION = os.environ.get("APP_VERSION", "2026.12.11-iptv")
 # 已上线的功能清单（/health 返回，便于确认部署是否包含音乐等新模块）
 APP_FEATURES = ["music", "bilibili", "admin", "custom"]
 
@@ -72,6 +72,48 @@ PUBLIC_M3U_SOURCES = [
 # 实测（2026-12）三源合并后 170 条候选里有 14 台「首选地址已失效、备选还能播」，
 # 只按地址评分选会让这些频道整台消失（CCTV-5/5+ 就是因此长期缺台）。
 PUBLIC_SELECT_PROBE_TRIES = 3
+
+# ---------------------------------------------------------------- 内置兜底频道
+# 公开源生态不稳定的兜底：免费源会整批死亡（2026-12-10/11 实测 74.91.26.218 境外
+# 中转一夜全灭，CCTV-1/2/3 因此从聚合列表整台消失），公开 m3u 里同名频道的新地址
+# 又多为死 IP / HTML 落地页。此列表是把公开源里散落的可用链路显式固化：
+# 与公开源候选同池参与「探测择优 / 同 URL 去重 / 两轮淘汰」，死链会被自然剔除、
+# 不会永久依赖；地址均为开发机 + 阿里云上海生产机双网实测可达（2026-12-11 晚）。
+# 注意：境外接力类地址本身也会过期，发现央视组告警时优先跑一遍公开源收集新链路
+# 补充进来，而不是直接删列表。
+BUILTIN_CHANNELS = [
+    {"name": "CCTV-1 综合", "url": "http://107.150.60.122/live/cctv1hd.m3u8"},
+    {"name": "CCTV-1 综合", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv1hd"},
+    {"name": "CCTV-2 财经", "url": "http://107.150.60.122/live/cctv2hd.m3u8"},
+    {"name": "CCTV-3 综艺", "url": "http://107.150.60.122/live/cctv3hd.m3u8"},
+    {"name": "CCTV-3 综艺",
+     "url": "http://222.169.85.8:9901/tsfile/live/0003_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-4 中文国际", "url": "http://107.150.60.122/live/cctv4hd.m3u8"},
+    {"name": "CCTV-5 体育", "url": "http://107.150.60.122/live/cctv5hd.m3u8"},
+    {"name": "CCTV-5+ 体育赛事", "url": "http://107.150.60.122/live/cctv5p.m3u8"},
+    {"name": "CCTV-5+ 体育赛事", "url": "http://107.150.60.122/live/cctv5plushd.m3u8"},
+    {"name": "CCTV-6 电影", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv6hd"},
+    {"name": "CCTV-7 国防军事", "url": "http://107.150.60.122/live/cctv7hd.m3u8"},
+    {"name": "CCTV-7 国防军事", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv7hd"},
+    {"name": "CCTV-8 电视剧", "url": "http://173.208.212.130:8181/720p/cctv8.m3u8"},
+    {"name": "CCTV-8 电视剧",
+     "url": "http://124.165.251.82:85/tsfile/live/0008_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-9 纪录", "url": "http://107.150.60.122/live/cctv9hd.m3u8"},
+    {"name": "CCTV-9 纪录", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv9hd"},
+    {"name": "CCTV-10 科教", "url": "http://107.150.60.122/live/cctv10hd.m3u8"},
+    {"name": "CCTV-10 科教", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv10hd"},
+    {"name": "CCTV-11 戏曲",
+     "url": "http://38.75.136.137:98/gslb/dsdqbv/cctv11hd.m3u8?auth=test20251009"},
+    {"name": "CCTV-12 社会与法",
+     "url": "http://124.165.251.82:85/tsfile/live/0012_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-13 新闻", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv13hd"},
+    {"name": "CCTV-14 少儿", "url": "https://event.pull.hebtv.com/jishi/cp2.m3u8"},
+    {"name": "CCTV-14 少儿", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv14hd"},
+    {"name": "CCTV-15 音乐", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv15hd"},
+    {"name": "CCTV-16 奥林匹克",
+     "url": "http://38.75.136.137:98/gslb/dsdqbv/cctv16hd.m3u8?auth=test20251009"},
+    {"name": "CCTV-17 农业农村", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv17hd"},
+]
 
 # 聚合刷新间隔（秒）——公开源部分每 6 小时刷新一次（含探测过滤）
 AGGREGATE_REFRESH_INTERVAL = 6 * 60 * 60

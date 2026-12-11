@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from config import PUBLIC_SELECT_PROBE_TRIES, XML_DATA_DIR
+from config import BUILTIN_CHANNELS, PUBLIC_SELECT_PROBE_TRIES, XML_DATA_DIR
 from core.aggregator import AggregatorUtils
 from core.sources import SourceUtils
 
@@ -483,6 +483,48 @@ class AggregateOrderTest(unittest.TestCase):
         self.assertEqual(
             names, ["河南卫视", "CCTV-1 综合", "湖南卫视", "某自定义流", "某B站频道"]
         )
+
+
+class BuiltinChannelsTest(unittest.TestCase):
+    """内置兜底频道：并入候选池同规则择优、覆盖 CCTV-1..17、择优走严格口径"""
+
+    def test_builtin_covers_all_cctv(self):
+        """CCTV-1..17 每个频道至少一条兜底地址（4K 除外，暂无可靠源）"""
+        names = {c["name"] for c in BUILTIN_CHANNELS}
+        for n in range(1, 18):
+            self.assertTrue(
+                any(name.startswith(f"CCTV-{n}") for name in names),
+                f"BUILTIN_CHANNELS 缺 CCTV-{n}",
+            )
+
+    def test_builtin_merged_as_same_pool_candidates(self):
+        """内置频道与公开源同台候选合并：不覆盖公开源、保留多路备选"""
+        public = [
+            {
+                "name": "CCTV-1 综合",
+                "url": "http://pub/cctv1.m3u8",
+                "tvg_name": "CCTV-1 综合",
+                "group_title": "央视",
+                "_resolution": 720,
+            }
+        ]
+        chans = public + AggregatorUtils._builtin_channels()
+        ranked = AggregatorUtils.rank_public(chans)
+        urls = [c[0]["url"] for c in ranked["CCTV-1 综合"]]
+        self.assertIn("http://pub/cctv1.m3u8", urls, "公开源候选不得被内置覆盖")
+        self.assertIn(
+            "http://107.150.60.122/live/cctv1hd.m3u8", urls, "内置兜底应并入候选"
+        )
+        self.assertGreaterEqual(len(ranked["CCTV-1 综合"]), 3)
+
+    def test_choose_reachable_default_probe_is_strict(self):
+        """择优默认探测必须走严格口径（与监控一致），403 不再被选入列表"""
+        ranked = {
+            "A": [({"name": "A", "url": "http://403/a.m3u8", "_resolution": 0}, 3, 0)]
+        }
+        with mock.patch("core.aggregator.probe_stream", return_value=False) as probe_mock:
+            AggregatorUtils.choose_reachable(ranked)
+        self.assertEqual(probe_mock.call_args.kwargs.get("accept_403"), False)
 
 
 if __name__ == "__main__":

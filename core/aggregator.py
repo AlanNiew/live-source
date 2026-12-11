@@ -12,6 +12,7 @@ from config import (
     BILIBILI_GROUP_NAME,
     BILIBILI_ONLY_MODE,
     BILIBILI_ROOMS,
+    BUILTIN_CHANNELS,
     CHANNEL_OVERRIDE_CACHE_TTL,
     CUSTOM_GROUP_NAME,
     FILTER_UNREACHABLE,
@@ -316,13 +317,16 @@ class AggregatorUtils:
         同台多来源时优先选「实测可达」的地址：
         按评分依次探测，最多试 PUBLIC_SELECT_PROBE_TRIES 路，首个可达即选；
         全部不可达则退回静态最优（交给 filter_unreachable 的两轮淘汰兜底）。
+        探测用严格口径（200/206，与监控 30 分钟全量流探测一致）——择优选进
+        列表的地址必须监控也认可达，否则出现「列表里有但监控一直 FAIL」的错位
+        （2026-12-11 生产实测：宽松口径选入 403/HTML 地址，监控整轮报不可达）
         :param ranked: rank_public 的结果
         :param probe: 探测函数（测试可注入），默认真实探测
         :return: key -> (频道, 地址质量分, 分辨率) 的 dict
         """
         probe = probe or (
             lambda url: probe_stream(
-                url, accept_403=True, user_agent=STREAM_PROBE_UA_LOOSE
+                url, accept_403=False, user_agent=STREAM_PROBE_UA_LOOSE
             )
         )
         tries = max(1, PUBLIC_SELECT_PROBE_TRIES)
@@ -554,13 +558,35 @@ class AggregatorUtils:
     # ------------------------------------------------------------ 缓存落盘
 
     @staticmethod
+    def _builtin_channels():
+        """
+        内置兜底频道（config.BUILTIN_CHANNELS）：CCTV 开路频道的保底候选池。
+        免费公开源会整批死亡（2026-12-11 实测境外中转一夜全灭导致 CCTV-1/2/3
+        从聚合列表消失），这些与公开源同池参与探测择优/两轮淘汰的死链兜底，
+        保证央视组在任何一轮都不会整组消失
+        :return: 频道 dict 列表（与公开源频道同构）
+        """
+        return [
+            {
+                "name": item["name"],
+                "tvg_name": item["name"],
+                "group_title": "央视",
+                "url": item["url"],
+                "_resolution": 0,
+            }
+            for item in BUILTIN_CHANNELS
+        ]
+
+    @staticmethod
     def prepare_public_channels():
         """
-        准备公开源频道：拉源 -> 过滤中文化 -> 同台排序 -> 探测择优 -> 探测过滤
+        准备公开源频道：拉源 -> 过滤中文化 -> 并入内置兜底 -> 同台排序 -> 探测择优 -> 探测过滤
         :return: 过滤后的公开频道 dict 列表
         """
         public_channels = SourceUtils.fetch_all_public_channels()
         public_channels = SourceUtils.filter_and_translate(public_channels)
+        # 内置兜底频道并入候选池：与公开源同规则择优（探测、同URL去重、两轮淘汰）
+        public_channels = public_channels + AggregatorUtils._builtin_channels()
         # 同台多路候选按质量排序，再逐路探测选出「真的能播」的那一条
         ranked = AggregatorUtils.rank_public(public_channels)
         best = AggregatorUtils.choose_reachable(ranked)
