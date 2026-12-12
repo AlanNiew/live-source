@@ -1,8 +1,10 @@
 """项目入口：创建 Flask 应用并启动后台调度
 
-注意：start_all() 在模块顶层调用，gunicorn 导入 main:app 时即启动三个 daemon 线程
-（XML 每日更新 / 聚合刷新 / 健康监控）。因此 GUNICORN_WORKERS 必须为 1，
-否则每个 worker 都会起一份线程，任务重复执行、告警邮件重复轰炸。
+注意：start_all() 在模块顶层调用，gunicorn 导入 main:app 时即触发调度启动。
+调度单实例由**调度文件锁**保证（core/proc_lock.py + scheduling.py）：
+拿不到锁的进程只提供 HTTP 服务并等待接管，即使 GUNICORN_WORKERS>1
+也不会重复执行任务、重复发告警邮件（仍建议保持 1，避免无谓的看护线程
+与 worker 回收时的状态重置）。
 """
 
 import atexit

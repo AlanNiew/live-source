@@ -53,6 +53,13 @@ XML_FILE_PATH = os.path.join(XML_DATA_DIR, "live.xml")
 GZ_FILE_PATH = os.path.join(XML_DATA_DIR, "live.xml.gz")
 AGGREGATED_M3U_PATH = os.path.join(XML_DATA_DIR, "aggregated.m3u")
 STREAM_FAILURES_PATH = os.path.join(XML_DATA_DIR, "stream_failures.json")
+# 调度单实例锁文件：保证 XML/聚合/监控线程全容器只跑一份（core/proc_lock.py，
+# 进程退出锁自动释放；文件内容仅为持有者 PID 信息，可随时删）
+SCHEDULER_LOCK_PATH = os.path.join(XML_DATA_DIR, "scheduler.lock")
+# 聚合缓存版本标记：APP_VERSION 变化时启动自动清除聚合缓存三件套
+# （aggregated.m3u / public_channels.json / stream_failures.json），
+# 替代「改完逻辑手动删缓存」的运维约定
+CACHE_VERSION_PATH = os.path.join(XML_DATA_DIR, "cache_version.txt")
 # 公开源过滤+探测后的频道缓存（官方源 1h 高频刷新时复用，避免频繁拉公开源与重复探测）
 PUBLIC_CHANNELS_CACHE_PATH = os.path.join(XML_DATA_DIR, "public_channels.json")
 EMAIL_TEMPLATE_PATH = os.path.join(BASE_DIR, "templates", "email_alert.html")

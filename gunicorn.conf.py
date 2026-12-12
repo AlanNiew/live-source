@@ -17,8 +17,11 @@ worker_connections = 1000
 timeout = 120
 keepalive = 5
 
-# Restart workers after this many requests, to help prevent memory leaks
-max_requests = 1000
+# Restart workers after this many requests, to help prevent memory leaks.
+# 注意：worker 回收会重置全部进程内状态（B 站流缓存/监控状态机/音乐登录态），
+# 调度连续性已由调度锁 + 看护线程保证（scheduling.py），但回收后首轮仍会
+# 重跑一次全量聚合。默认从 1000 放宽到 10000 以降低重置频率；确有内存泄漏再收紧。
+max_requests = int(os.getenv("GUNICORN_MAX_REQUESTS", 10000))
 max_requests_jitter = 100
 
 # Logging
