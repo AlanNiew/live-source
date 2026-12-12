@@ -353,7 +353,7 @@ class AggregatorSelectReachableTest(unittest.TestCase):
 
     def test_probe_tries_limited(self):
         """最多试 PUBLIC_SELECT_PROBE_TRIES 路，不能把候选全探一遍"""
-        urls = [f"http://h{i}/x.m3u8" for i in range(6)]
+        urls = [f"http://h{i}/x.m3u8" for i in range(PUBLIC_SELECT_PROBE_TRIES + 3)]
         ranked = self._ranked(urls)
         probed = []
         AggregatorUtils.choose_reachable(
