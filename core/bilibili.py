@@ -38,6 +38,9 @@ _logger = get_logger('bilibili')
 
 # 内存缓存锁：保护 _play_cache 与房间信息缓存
 _cache_lock = threading.Lock()
+# 动态频道列表写锁：load→改→save 的读改写必须串行化，
+# 两个并发 POST/DELETE 交替执行会互相覆盖、丢失对方的变更
+_rooms_lock = threading.Lock()
 # 流地址解析缓存 {room_id: (expire_ts, 线路列表)}
 # 线路 = [(m3u8_url, base_url, query), (备用m3u8_url, 备用base_url, 备用query), ...]
 _play_cache = {}
@@ -136,11 +139,12 @@ class BilibiliUtils:
         添加一个动态频道（按 room_id 去重，已存在则更新名称）
         :return: 添加后的完整动态列表
         """
-        rooms = [r for r in BilibiliUtils.load_custom_rooms()
-                 if r.get("room_id") != room_id]
-        rooms.append({"name": name, "room_id": room_id})
-        BilibiliUtils.save_custom_rooms(rooms)
-        return rooms
+        with _rooms_lock:
+            rooms = [r for r in BilibiliUtils.load_custom_rooms()
+                     if r.get("room_id") != room_id]
+            rooms.append({"name": name, "room_id": room_id})
+            BilibiliUtils.save_custom_rooms(rooms)
+            return rooms
 
     @staticmethod
     def remove_custom_room(room_id):
@@ -148,12 +152,13 @@ class BilibiliUtils:
         删除一个动态频道
         :return: (是否删除成功, 删除后的完整动态列表)
         """
-        rooms = BilibiliUtils.load_custom_rooms()
-        new_rooms = [r for r in rooms if r.get("room_id") != room_id]
-        removed = len(new_rooms) != len(rooms)
-        if removed:
-            BilibiliUtils.save_custom_rooms(new_rooms)
-        return removed, new_rooms
+        with _rooms_lock:
+            rooms = BilibiliUtils.load_custom_rooms()
+            new_rooms = [r for r in rooms if r.get("room_id") != room_id]
+            removed = len(new_rooms) != len(rooms)
+            if removed:
+                BilibiliUtils.save_custom_rooms(new_rooms)
+            return removed, new_rooms
 
     @staticmethod
     def resolve_room_by_uid(uid):

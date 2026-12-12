@@ -99,17 +99,30 @@ class XmlUtils:
     @staticmethod
     def get_and_save_xml_data():
         """
-        获取XML数据并保存到文件（原子写入），同时生成压缩文件
+        获取XML数据并保存到文件（原子写入），同时生成压缩文件。
+        拉取失败（空 tv 兜底/请求异常）时不覆盖磁盘上已有的旧节目单：
+        旧数据虽过期但仍比空数据可用，避免上游一次抖动把 EPG 永久清空
+        （陈旧与否由监控的 EPG_STALE_HOURS 检测兜底告警）。
         :return: XML 文本内容
         """
         try:
             xml_content = XmlUtils._fetch_xml_content()
+            if xml_content == XmlUtils.EMPTY_XML and (
+                os.path.exists(XML_FILE_PATH) or os.path.exists(GZ_FILE_PATH)
+            ):
+                _logger.warning(
+                    "EPG 拉取失败（空 tv），保留磁盘旧节目单不覆盖"
+                )
+                return XmlUtils.load_xml_from_file()
             atomic_write_text(XML_FILE_PATH, xml_content)
             atomic_write_gzip(GZ_FILE_PATH, xml_content)
             _logger.info(f"XML数据已保存到 {XML_FILE_PATH} 和 {GZ_FILE_PATH}")
             return xml_content
         except Exception as e:
             _logger.warning(f"获取并保存XML数据时出错: {str(e)}")
+            # 异常路径同样优先返回旧节目单（先查存在性，避免 load 回递归）
+            if os.path.exists(GZ_FILE_PATH) or os.path.exists(XML_FILE_PATH):
+                return XmlUtils.load_xml_from_file()
             return XmlUtils.EMPTY_XML
 
     @staticmethod

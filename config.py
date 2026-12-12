@@ -5,6 +5,7 @@
 """
 
 import datetime
+import hashlib
 import os
 import re
 
@@ -30,6 +31,19 @@ APP_FEATURES = ["music", "bilibili", "admin", "custom"]
 API_TOKEN = os.environ.get("API_TOKEN", "hntv-secret-token-2025")
 # 上游 HNTV API 签名密钥（弱默认值兜底；main.py 旧硬编码已迁至此处）
 SECRET_KEY = os.environ.get("HNTV_SECRET_KEY", "6ca114a836ac7d73")
+
+# 上游 HNTV 请求超时（秒）：全部 hntv_client 外呼必须带超时。
+# 无超时的 requests 在对端黑洞（连接后不回包）时会无限挂起——这些调用
+# 位于聚合锁内与 EPG 每频道循环里，一次挂起会冻死整个聚合/EPG 刷新。
+HNTV_REQUEST_TIMEOUT = int(os.environ.get("HNTV_REQUEST_TIMEOUT", "15"))
+
+# Flask session 签名密钥：从 SECRET_KEY 派生，与上游 HNTV 签名密钥职责分离。
+# 不能直接用 SECRET_KEY 当 session 密钥：其弱默认值写在仓库里是公开的，
+# 一旦 .env 注入失败，任何人都能用公开值伪造管理后台的登录 cookie。
+# 注意：SECRET_KEY 变更会使派生密钥随之变化，已有登录会话失效（重新登录即可）。
+SESSION_SECRET_KEY = hashlib.sha256(
+    ("hntv-api-session-sign:" + SECRET_KEY).encode("utf-8")
+).hexdigest()
 
 # ---------------------------------------------------------------- 路径
 # 磁盘缓存目录与文件（全部自动创建）
@@ -353,6 +367,11 @@ CHECK_WINDOW_END_HOUR = 24  # 结束（不含）
 
 CHECK_INTERVAL = 600  # 健康检测间隔（秒），10 分钟一轮
 STARTUP_DELAY = 90  # 首次检测延迟（秒）：等聚合任务跑完首次，避免启动初期误报
+
+# EPG 缓存最大允许未刷新时长（小时）：每天 02:30 刷新一次，正常最大间隔约 24.5h，
+# 阈值放宽到 26h；EPG 拉取失败时旧文件被保留（epg.py 不覆盖），超龄即视为节目单
+# 失效——「陈旧的 EPG」对用户等于没有节目单，不能只查「非空」
+EPG_STALE_HOURS = int(os.environ.get("EPG_STALE_HOURS", "26"))
 
 # 流地址可达性检测（低频全量探测）配置
 STREAM_CHECK_INTERVAL = 1800  # 全量流探测间隔（秒），30 分钟一轮

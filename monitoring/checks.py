@@ -1,11 +1,14 @@
 """健康检测项：服务存活/直播列表/EPG/流探测，含常规与流探测两套状态机"""
 import datetime
+import os
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from config import (ALERT_GROUPS, DEFAULT_GROUP_NAME, DEFAULT_GROUP_RATIO,
-                    EPG_URL, GMT8, GROUP_HEALTH_RATIOS, HEALTH_URL, M3U_URL,
+                    EPG_STALE_HOURS, EPG_URL, GMT8, GZ_FILE_PATH,
+                    GROUP_HEALTH_RATIOS, HEALTH_URL, M3U_URL,
                     MIN_CHANNEL_COUNT, STREAM_CHECK_CONCURRENCY)
 from core.logger import get_logger
 from core.probing import probe_stream
@@ -92,8 +95,9 @@ class CheckUtils:
     @staticmethod
     def check_epg():
         """
-        检测 EPG 节目单：/api/live.xml.gz 返回 200 且内容非空
-        只验证可下载，不解压解析（gzip 内容有即视为正常）
+        检测 EPG 节目单：/api/live.xml.gz 返回 200 且内容非空，
+        且本地缓存未超过 EPG_STALE_HOURS 小时（每天 02:30 刷新，
+        拉取失败时旧文件被保留，超龄说明连续一天以上没有成功刷新）
         :return: (正常bool, 大小KBint)
         """
         try:
@@ -101,7 +105,21 @@ class CheckUtils:
             if r.status_code != 200:
                 return False, 0
             size_kb = len(r.content) // 1024
-            return size_kb > 0, size_kb
+            if size_kb <= 0:
+                return False, 0
+            # 新鲜度：陈旧的 EPG 对用户等于没有节目单，不能只查「非空」。
+            # 只在本机缓存文件存在时校验（反代/远端部署本地无文件则跳过）
+            try:
+                age_h = (time.time() - os.path.getmtime(GZ_FILE_PATH)) / 3600
+                if age_h > EPG_STALE_HOURS:
+                    _logger.warning(
+                        f"EPG 缓存已 {age_h:.0f} 小时未刷新"
+                        f"（阈值 {EPG_STALE_HOURS}h），判定节目单异常"
+                    )
+                    return False, size_kb
+            except OSError:
+                pass
+            return True, size_kb
         except Exception as e:
             _logger.warning(f"epg 检测请求失败: {str(e)}")
             return False, 0
@@ -184,7 +202,7 @@ class CheckUtils:
                 {
                     "name": "节目单 (EPG)",
                     "status": epg_ok,
-                    "detail": f"{epg_size} KB" if epg_ok else "不可用或为空",
+                    "detail": f"{epg_size} KB" if epg_ok else "不可用、为空或已过期",
                 },
             ]
             AlertUtils.send_alert(

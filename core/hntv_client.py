@@ -1,10 +1,11 @@
 """HNTV 官方 API 客户端：令牌校验、签名、直播列表/EPG 接口封装"""
 import hashlib
+import hmac
 import time
 
 import requests
 
-from config import API_TOKEN, SECRET_KEY
+from config import API_TOKEN, HNTV_REQUEST_TIMEOUT, SECRET_KEY
 
 
 class TokenUtils:
@@ -13,11 +14,11 @@ class TokenUtils:
     @staticmethod
     def verify_token(token):
         """
-        验证 API 令牌
+        验证 API 令牌（恒定时间比较，防时序侧信道）
         :param token: 提供的令牌
         :return: 令牌是否有效
         """
-        return token == API_TOKEN
+        return hmac.compare_digest(str(token), str(API_TOKEN))
 
 
 class CryptoUtils:
@@ -54,7 +55,9 @@ class ApiUtils:
         :return: requests.Response
         """
         url = "https://pubmod.hntv.tv/program/getAuth/live/class/program/11/"
-        return requests.get(url, headers=CryptoUtils._auth_headers())
+        return requests.get(
+            url, headers=CryptoUtils._auth_headers(), timeout=HNTV_REQUEST_TIMEOUT
+        )
 
     @staticmethod
     def get_hntv_epg_data(cid, date_timestamp):
@@ -65,4 +68,6 @@ class ApiUtils:
         :return: requests.Response
         """
         url = f"https://pubmod.hntv.tv/program/getAuth/vod/originStream/program/{cid}/{date_timestamp}"
-        return requests.get(url, headers=CryptoUtils._auth_headers())
+        return requests.get(
+            url, headers=CryptoUtils._auth_headers(), timeout=HNTV_REQUEST_TIMEOUT
+        )

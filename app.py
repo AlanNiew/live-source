@@ -15,6 +15,7 @@ from config import (
     GZ_FILE_PATH,
     SECRET_KEY,
     SESSION_COOKIE_SECURE,
+    SESSION_SECRET_KEY,
 )
 from core.aggregator import AggregatorUtils, register_refresh_callback
 from core.bilibili import BilibiliUtils
@@ -26,8 +27,9 @@ from core.music import MusicUtils
 def create_app():
     """创建 Flask 应用（含缓存配置与路由）"""
     app = Flask(__name__)
-    # session 签名密钥（管理后台登录态）
-    app.secret_key = SECRET_KEY
+    # session 签名密钥（管理后台登录态）：从 SECRET_KEY 派生的独立密钥，
+    # 不与上游 HNTV 签名密钥共用（见 config.SESSION_SECRET_KEY 注释）
+    app.secret_key = SESSION_SECRET_KEY
     # 会话 cookie 加固：禁 JS 读取 + SameSite=Lax（防跨站请求携带登录态）
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
