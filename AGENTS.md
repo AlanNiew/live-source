@@ -15,10 +15,10 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 
 - `main.py`：入口薄层（`create_app()` + `scheduling.start_all()`）；`app.py`：Flask 工厂与全部路由
 - `config.py`：**全部常量/环境变量集中**（token/密钥/路径/阈值/源列表/时区），`load_dotenv` 唯一入口
-- `core/`（业务核心，零 Flask 依赖）：`hntv_client.py`（HNTV 官方 API 鉴权与请求）、`epg.py`（EPG XML）、`sources.py`（公开源拉取/解析/评分/过滤）、`aggregator.py`（聚合编排/探测过滤/缓存/降级 + B 站频道合并）、`probing.py`（流探测单实现）、`bilibili.py`（B 站直播：房间解析/流解析/m3u8 重写/分片反代/动态房间管理）、`atomic_io.py`（原子写：临时文件 + `os.replace`，崩溃不留半文件）、`logger.py`（统一日志：stdout + 滚动文件 + SQLite WARNING+）、`music.py`（ge-whale-music 网易云接口代理 + 歌单管理，仅元数据转发不做流反代）
+- `core/`（业务核心，零 Flask 依赖）：`hntv_client.py`（HNTV 官方 API 鉴权与请求，**全部请求带超时** `HNTV_REQUEST_TIMEOUT`）、`epg.py`（EPG XML；拉取失败**不覆盖旧缓存**）、`sources.py`（公开源拉取/解析/评分/过滤）、`aggregator.py`（聚合编排/探测过滤/缓存/降级 + B 站频道合并）、`probing.py`（流探测单实现）、`bilibili.py`（B 站直播：房间解析/流解析/m3u8 重写/分片反代/动态房间管理，动态列表读写有 `_rooms_lock`）、`atomic_io.py`（原子写：临时文件 + `os.replace`，崩溃不留半文件）、`logger.py`（统一日志：stdout + 滚动文件 + SQLite WARNING+）、`proc_lock.py`（跨进程文件锁：调度单实例防护）、`music.py`（ge-whale-music 网易云接口代理 + 歌单管理，仅元数据转发不做流反代）
 - `admin/`（管理后台）：`db.py`（SQLite 数据层，零依赖，被 core/monitoring 单向引用；含 get_effective_* 运行时设置读取）、`api.py`（/api/admin/* Blueprint，session 鉴权）、`web.py`（/admin/* 页面路由）；页面模板在 `templates/admin/`（Bootstrap CDN + 原生 fetch，数据全部走管理 API，含「设置」页管理运行时配置）
 - `monitoring/`：`checks.py`（检测项+两套状态机）、`alerts.py`（邮件 HTML+发送）、`scheduler.py`（检测循环+时段窗口）
-- `scheduling.py`：三个 daemon 线程统一入口 `start_all()`
+- `scheduling.py`：三个 daemon 线程统一入口 `start_all()`；**调度单实例由文件锁保证**（`core/proc_lock.py`，锁文件 `xml_data/scheduler.lock`）
 - `scripts/`：运维脚本（`seed_admin_settings.py` 初始化运行时设置、`add_bili_room.py`、`test_email.py`）
 - `tests/`：unittest（探测判据/两轮淘汰/状态机/时段窗口）
 
@@ -27,6 +27,7 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 键：`API_TOKEN`、`HNTV_SECRET_KEY`、`ADMIN_PASSWORD`（管理后台登录密码，**默认空 = 管理功能整体禁用**）、`email`、`password`（QQ/163 邮箱授权码）、`BILIBILI_COOKIE`、`BILIBILI_ONLY_MODE`、`BILIBILI_DIRECT_SEGMENTS`、`PUBLIC_BASE_URL`、`MUSIC_API_BASE`、`MUSIC_COOKIE_SECRET`（音乐后台必需，缺失则无法加密保存公用会员 cookie）。`.env` 已被 git 移除跟踪（历史中已清除，见 `.env.example` 打码模板），**不要提交或打印其内容**。
 
 - `API_TOKEN` / `HNTV_SECRET_KEY` 在 `config.py` 有弱默认值兜底（`hntv-secret-token-2025` / `6ca114a836ac7d73`），生产必须显式覆盖
+- **管理后台 session 密钥不用 SECRET_KEY 裸值**：Flask `app.secret_key` 用 `config.SESSION_SECRET_KEY`（由 SECRET_KEY 派生）。原因是 SECRET_KEY 的弱默认值在仓库里公开，直接当 session 密钥时 .env 注入失败即可被伪造登录 cookie；派生密钥随 SECRET_KEY 变化，改 SECRET_KEY 后已有登录会话失效（重新登录即可）
 - 上游 HNTV API 鉴权 = `timestamp` + `sign` 两个请求头，`sign = sha256(SECRET_KEY + timestamp)`（`core/hntv_client.py:CryptoUtils`）
 - 容器部署：`.dockerignore` 排除 `.env`（密钥不进镜像），`docker/build.sh` 用 `--env-file` 注入；**格式必须 `KEY=VALUE`（键名后无空格、值不带引号、无行内注释）**，否则 docker 解析失败或值带引号导致 SMTP 认证失败
 - `docker/build.sh` 与 `docker/docker-compose.prod.yml` 均挂载 `xml_data:/app/xml_data` 持久卷（admin.db 管理数据 / app.log / 聚合缓存重建不丢）；compose 端口 15002:5002 与文档一致
@@ -34,23 +35,24 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 ## 架构与运行关键点
 
 - `app.py` 路由：`/api/proxy`、`/api/generate-sign`（需 Bearer token）、`/api/live.m3u8`、`/api/live.xml`、`/api/live.xml.gz`、`/health`、`/api/bilibili/*`（`<room_id>/live.m3u8` 代理主清单、`<room_id>/seg/<path>` 分片反代、`<room_id>/status` 开播状态、`rooms` GET 列全部/POST 添加、`rooms/<room_id>` DELETE 删除，写操作需 Bearer token）、`/api/music/*`（歌单列表/详情/搜索/播放地址/歌词 + 歌单增删，POST/DELETE 需 Bearer token）、`/api/admin/*`（管理 API，session 鉴权，`ADMIN_PASSWORD` 空则整体 403）、`/admin/*`（管理页面，未登录 302 跳登录页）
-- **调度线程在导入时启动**：`main.py` 模块顶层调 `start_all()`，gunicorn 导入 `main:app` 即触发。因此 **`GUNICORN_WORKERS` 必须为 1**（`gunicorn.conf.py` 默认已是 1），否则 XML 更新/聚合刷新/健康检测重复执行、告警邮件重复轰炸。worker 类型是 `gthread`（`GUNICORN_THREADS` 默认 8）：音乐/B 站等阻塞式上游调用只占一个线程，不会把管理页和播放列表请求全排在后面（sync 单 worker 时表现为页面一直「加载中」）；线程不改变进程数，定时任务仍唯一
+- **调度线程在导入时启动**：`main.py` 模块顶层调 `start_all()`，gunicorn 导入 `main:app` 即触发。**调度单实例由文件锁保证**（`core/proc_lock.py`）：拿不到调度锁的进程只提供 HTTP 服务并起看护线程，原持有进程退出后自动接管——`GUNICORN_WORKERS` 不再是正确性的硬前提（仍建议保持默认 1，避免无谓的看护线程与 worker 回收时的状态重置）。worker 类型是 `gthread`（`GUNICORN_THREADS` 默认 8）：音乐/B 站等阻塞式上游调用只占一个线程，不会把管理页和播放列表请求全排在后面（sync 单 worker 时表现为页面一直「加载中」）
 - `/health` 返回 `{status, version, features}`：部署后用 `curl /health` 核对 `features` 是否含 `music`，即可确认线上镜像是否为最新（旧镜像缺新接口时，管理页会一直「读取中」，前端现已提示「接口不存在 HTTP 404，后端版本过旧」）
 - **`gunicorn.conf.py` 不要开 `preload_app`**：preload 会在 master fork worker 时复制 daemon 线程，导致 worker 锁死（120s 超时被 SIGKILL，健康检测全超时）——踩过的坑，见 commit fd5d9ca
 - 三个后台 daemon 线程（`scheduling.py:start_all`）：XML 每日更新（每天 GMT+8 02:30 刷 EPG）、聚合刷新（**双频率**：公开源每 6h + 官方源每 2h）、健康监控（常规 10 分钟一轮 + 流探测 30 分钟一轮，状态翻转才发邮件）
 
-## 磁盘缓存（改逻辑后必须清缓存验证）
+## 磁盘缓存（聚合缓存随 APP_VERSION 自动失效）
 
 `xml_data/` 目录，全部 `os.makedirs(... exist_ok=True)` 自动创建：
 
-- `live.xml` / `live.xml.gz`：EPG 数据，**每天仅 02:30 刷新一次**。`/api/live.xml` 直接读缓存文件（优先 gz）；`/api/live.xml.gz` 文件不存在才现场生成
+- `live.xml` / `live.xml.gz`：EPG 数据，**每天仅 02:30 刷新一次**。`/api/live.xml` 直接读缓存文件（优先 gz）；`/api/live.xml.gz` 文件不存在才现场生成。**EPG 拉取失败时旧文件不覆盖**（`epg.py`），陈旧由监控 `EPG_STALE_HOURS`（默认 26h）检测告警
 - `aggregated.m3u`：多源聚合结果（hntv 官方 + 5 个公开源）；`/api/live.m3u8` 读它，无缓存才触发首次生成。**官方源每 2h 刷新（签名有效期约 4h），公开源每 6h 刷新（含探测过滤）**
 - `public_channels.json`：公开源过滤+探测后的频道缓存（官方源刷新（2h）时复用，避免频繁拉公开源）
 - `stream_failures.json`：聚合探测的跨轮失败记录（连续两轮失败才丢弃频道）
 - `bilibili_rooms.json`：B 站 uid→room_id 的解析结果磁盘缓存（**不是**频道列表；流地址签名约 4h 过期，内存另有 30 分钟 TTL）
 - `bilibili_custom_rooms.json`：运行时动态添加的 B 站频道（POST/DELETE `/api/bilibili/rooms` 写入，重启不丢；**与上面的解析缓存语义不同，勿混用**）
 - `music_playlists.json`：音乐动态歌单（POST /api/music/playlists 写入，与 config.MUSIC_PLAYLISTS 静态配置合并去重）
-- **改了聚合/过滤逻辑后，手动删除 `xml_data/aggregated.m3u`（和 `stream_failures.json`）再重启**，否则旧结果一直生效
+- `scheduler.lock`：调度单实例文件锁（进程退出自动释放，内容仅为持有者 PID 信息，可删）
+- `cache_version.txt`：**聚合缓存版本标记**——启动时（持调度锁的进程）比对 `APP_VERSION`，版本变化自动清除 `aggregated.m3u` / `public_channels.json` / `stream_failures.json`；**改了聚合/过滤逻辑只需 bump `APP_VERSION` 再部署，无需手动删缓存**（手动删也仍有效）
 
 ## 聚合逻辑（core/sources.py + core/aggregator.py）
 
@@ -62,14 +64,14 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 - hntv 官方频道优先级最高，公开源只补充官方没有的频道；分组输出顺序固定 河南卫视 -> 央视 -> 卫视 -> 自定义 -> B站直播
 - **组内顺序是强制规则**（`channel_sort_rank`，聚合输出最后一步统一排序，覆盖层改名/改分组后仍生效）：央视按频道号 CCTV-1..17 升序（5+ 紧随 5，CCTV-4K 殿后，`CCTV-4K 超高清` 不会被误解析成频道 4）；卫视按 `config.SATELLITE_ORDER` 名录（一线台在前），名录外按名称码点殿后；河南卫视/自定义/B站保持写入顺序（官方接口/管理库 sort_order/配置顺序）。任何来源、任何轮次、任何降级路径输出的节目单顺序都必须一致
 - **自定义流**（sources 表 type=custom，外部工具转流如抖音，见 `DOUYIN_LIVE.md`）：不参与探测，按名去重补充进聚合，分组「自定义」
-- **聚合时探测过滤**（`prepare_public_channels` 阶段）：公开源频道宽松探测（200/206/403 可达；200/206 还要求响应不是网页/JSON——200+text/html 落地页属假可达，`probing.py` 会拦），连续两轮失败才丢弃；hntv 官方源永不探测；失败记录跨轮持久化；过滤后的公开频道缓存到 `public_channels.json` 供官方源高频刷新复用
+- **聚合时探测过滤**（`prepare_public_channels` 阶段）：公开源频道**严格探测**（仅 200/206 可达，与择优/监控同口径；200/206 还要求响应不是网页/JSON——200+text/html 落地页属假可达，`probing.py` 会拦），连续两轮失败才丢弃。2026-12-12 起三处口径统一为严格：此前的宽松口径（403 也算可达）会让「择优全挂回退的 403 型地址」永远通过过滤、留在列表里，而监控每 30 分钟判它 FAIL，形成永久错位；hntv 官方源永不探测；失败记录跨轮持久化；过滤后的公开频道缓存到 `public_channels.json` 供官方源高频刷新复用
 - **聚合互斥锁 + 首请求降级**：`_aggregate_lock` 保证同一时刻只有一个完整聚合；启动窗口期无缓存且后台聚合进行中时，`/api/live.m3u8` 秒级降级返回官方源列表（不重复全量聚合、不阻塞），后台完成自动切回完整列表
 
 ## 监控告警（monitoring/）
 
 - 默认自检地址 `localhost:5002`（monitor 跑在容器内部，用 gunicorn 监听端口；宿主机映射端口 `15002` 在容器内连不上）。若未来加 nginx 反代，需设 `MONITOR_HEALTH_URL` 等环境变量指向反代入口
 - `MIN_CHANNEL_COUNT=30`：正常聚合约 70 频道，若公开源全挂只剩 hntv 约 15，会触发告警
-- 常规检测 10 分钟一轮（health/m3u 列表/epg）；**低频全量流探测**每 30 分钟并发探测列表里所有流（GET+Range 读少量字节，200/206 算可达，网页/JSON 响应不算——同 probing.py 的假可达甄别），独立状态机
+- 常规检测 10 分钟一轮（health/m3u 列表/epg）；EPG 检测除「可下载且非空」外还校验**本地缓存新鲜度**（`EPG_STALE_HOURS` 默认 26h，超龄判异常——EPG 拉取失败时旧文件被保留，不能只看非空）；**低频全量流探测**每 30 分钟并发探测列表里所有流（GET+Range 读少量字节，200/206 算可达，网页/JSON 响应不算——同 probing.py 的假可达甄别），独立状态机
 - **分组分级阈值**：河南卫视 90% / 央视 80% / 卫视 20%（`GROUP_HEALTH_RATIOS`）；邮件告警只看重要组（`ALERT_GROUPS`），卫视不达标仅日志展示；聚合列表拉取失败视为系统性故障仍告警
 - **检测时段**：仅 GMT+8 8:00-24:00 检测，0:00-7:59 两个循环都休眠到下一个 8:00（`_window_wait_seconds`，按 GMT+8 判断，不依赖容器时区）
 - 邮件模板在 `templates/email_alert.html`（占位符填充，`monitoring/alerts.py:build_html`）
@@ -96,7 +98,7 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 
 ## 已知坑
 
-- 项目内 `email/` 目录与 Python 标准库 `email` 同名冲突。`monitoring/alerts.py:send_alert` 用 `importlib.util.spec_from_file_location` 从绝对路径加载 `send_assistant.py`；**新代码不要 `import email` 或 `from email...`**，照抄 alerts.py 的加载方式
+- 历史坑已拆：项目内曾有 `email/` 目录与 Python 标准库 `email` 同名（靠 PEP 420「正则包优先」侥幸共存，只能 `importlib` 绝对路径加载）。**2026-12-12 已改名为 `mail_assistant/`**，`monitoring/alerts.py` 现正常 `from mail_assistant.send_assistant import EmailNotifier`；新代码禁止再创建与标准库同名的顶层目录
 - 所有日期/定时/EPG 时间戳均按 **GMT+8** 处理（`config.py:GMT8`），不要用本地时区
 - `git status` 显示 `xml_data/` 未跟踪：`.gitignore` 已排除 `.env`、`__pycache__/`、`*.pyc`、`/.idea/`，**不要把缓存与密钥提交**
 - 容器内无 `.env` 文件是正常的（`.dockerignore` 排除 + `--env-file` 注入），进容器排查用 `env | cut -d= -f1` 看键名

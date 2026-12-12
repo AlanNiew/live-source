@@ -62,8 +62,9 @@ SCHEDULER_LOCK_PATH = os.path.join(XML_DATA_DIR, "scheduler.lock")
 CACHE_VERSION_PATH = os.path.join(XML_DATA_DIR, "cache_version.txt")
 # 公开源过滤+探测后的频道缓存（官方源 1h 高频刷新时复用，避免频繁拉公开源与重复探测）
 PUBLIC_CHANNELS_CACHE_PATH = os.path.join(XML_DATA_DIR, "public_channels.json")
+# 邮件告警模板路径；发送实现已移入 mail_assistant/ 包（原 email/ 目录
+# 与标准库同名冲突，已改名拆雷），可正常 import，无需路径加载
 EMAIL_TEMPLATE_PATH = os.path.join(BASE_DIR, "templates", "email_alert.html")
-EMAIL_MODULE_PATH = os.path.join(BASE_DIR, "email", "send_assistant.py")
 
 # ---------------------------------------------------------------- 聚合
 # 公开 m3u 源列表（五个源互补）：

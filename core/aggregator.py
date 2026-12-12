@@ -503,9 +503,13 @@ class AggregatorUtils:
     def filter_unreachable(channels):
         """
         对公开源频道列表做可达性探测过滤（仅在 prepare_public_channels 阶段调用）：
-        - 宽松判定探测（200/206/403 均可达）；本轮不可达计数+1，
-          连续 STREAM_FAIL_LIMIT 轮失败才丢弃，本轮可达清空计数
+        - 严格判定探测（仅 200/206 可达，与择优 choose_reachable / 监控同口径）；
+          本轮不可达计数+1，连续 STREAM_FAIL_LIMIT 轮失败才丢弃，本轮可达清空计数
         - 官方频道不经过本方法（永不因探测被过滤）
+        口径统一的原因：宽松口径（403 算可达）会让「择优全不可达回退的 403 型
+        地址」永远通过过滤、永远留在列表里，而监控的严格口径每 30 分钟都判它
+        FAIL——形成「列表里有、监控永远红」的永久错位；统一严格后，这类地址
+        走两轮淘汰真正退出列表，三方（择优/过滤/监控）判定一致。
         :param channels: 已择优的公开频道 dict 列表
         :return: 过滤后的频道列表（连续两轮失败者被剔除，第一轮失败保留）
         """
@@ -516,14 +520,14 @@ class AggregatorUtils:
         failures = AggregatorUtils._load_failures()
         probed_urls = set(urls)
 
-        # 并发探测（宽松判定：403 也算可达；用聚合专用 UA 保持历史行为）
+        # 并发探测（严格判定：与择优/监控同口径；聚合专用 UA 保持源端视角区分）
         results = {}
         with ThreadPoolExecutor(max_workers=STREAM_CHECK_CONCURRENCY) as executor:
             for url, ok in zip(
                 urls,
                 executor.map(
                     lambda u: probe_stream(
-                        u, accept_403=True, user_agent=STREAM_PROBE_UA_LOOSE
+                        u, accept_403=False, user_agent=STREAM_PROBE_UA_LOOSE
                     ),
                     urls,
                 ),

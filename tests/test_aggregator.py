@@ -1,4 +1,4 @@
-"""聚合测试：两轮淘汰语义、官方源跳过、403 宽松、失败记录读写与裁剪"""
+"""聚合测试：两轮淘汰语义、官方源跳过、403 口径统一（严格）、失败记录读写与裁剪"""
 
 import json
 import os
@@ -106,6 +106,23 @@ class AggregatorFilterTest(unittest.TestCase):
         AggregatorUtils.filter_unreachable(channels)
         rec = json.load(open(self.fail_path, encoding="utf-8"))
         self.assertNotIn("http://old/gone.m3u8", rec)
+
+    def test_filter_probe_is_strict(self):
+        """过滤探测必须走严格口径（与择优/监控一致）：403 计入失败、走向淘汰，
+        消除「择优回退的 403 地址永远留在列表、监控却每轮判红」的错位"""
+        channels = self._build()
+        self.results = {
+            "http://good/cctv1.m3u8": True,
+            "http://bad/bjws.m3u8": False,
+        }
+        self.probe_mock.reset_mock()
+        AggregatorUtils.filter_unreachable(channels)
+        self.assertTrue(self.probe_mock.call_args_list)
+        for call in self.probe_mock.call_args_list:
+            self.assertFalse(
+                call.kwargs.get("accept_403", False),
+                "filter_unreachable 的探测必须 accept_403=False",
+            )
 
     def test_db_stream_fail_limit_override(self):
         """stream_fail_limit 动态读取：DB=1 时第一轮失败即丢弃"""

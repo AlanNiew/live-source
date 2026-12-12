@@ -6,7 +6,6 @@
 
 退出码：0=发送成功；1=失败（缺失配置/发送失败）
 """
-import importlib.util
 import os
 import sys
 import time
@@ -31,12 +30,13 @@ def load_env():
 
 
 def load_notifier():
-    """importlib 加载 email/send_assistant.py（与 monitoring/alerts.py 生产链路一致）"""
-    module_path = os.path.join(BASE_DIR, 'email', 'send_assistant.py')
-    spec = importlib.util.spec_from_file_location('send_assistant', module_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.EmailNotifier
+    """加载 mail_assistant 的 EmailNotifier（与 monitoring/alerts.py 生产链路一致）"""
+    # 原 email/ 目录与标准库同名、只能路径加载；改名后正常 import。
+    # send_assistant 内部对 core.logger 的依赖有标准库回退，无 deps 环境也可用
+    if BASE_DIR not in sys.path:
+        sys.path.insert(0, BASE_DIR)
+    from mail_assistant.send_assistant import EmailNotifier
+    return EmailNotifier
 
 
 def main():

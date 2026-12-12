@@ -5,14 +5,14 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import List, Optional, Union
 
-# 日志：优先走项目统一日志（core.logger）；本模块可能被 importlib 独立加载或脚本复用，
+# 日志：优先走项目统一日志（core.logger）；本模块也可能被独立脚本复用，
 # 项目日志不可用时回退标准 logging（保留原 print 信息不丢失）
 try:
     from core.logger import get_logger
-    _log = get_logger('email')
+    _log = get_logger('mail_assistant')
 except Exception:
     import logging
-    _log = logging.getLogger('email')
+    _log = logging.getLogger('mail_assistant')
     if not _log.handlers:
         _log.addHandler(logging.StreamHandler())
         _log.setLevel(logging.INFO)

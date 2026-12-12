@@ -39,7 +39,7 @@
 │   ├── alerts.py         # 邮件 HTML 构建与发送
 │   └── scheduler.py      # 检测循环 + 时段窗口（GMT+8 8:00-24:00）
 ├── scripts/              # 运维脚本（seed_admin_settings / add_bili_room / test_email …）
-├── email/                # 邮件发送模块（send_assistant.py）
+├── mail_assistant/         # 邮件发送模块（send_assistant.py；原 email/ 目录已改名拆标准库同名冲突）
 ├── templates/            # 邮件告警 HTML 模板 + 管理后台页面（templates/admin/）
 ├── docker/               # Docker 构建与部署脚本
 ├── tests/                # unittest 测试（标准库，无外部依赖）
@@ -190,8 +190,8 @@ python -m unittest discover -s tests -t .
 
 ## 架构要点
 
-- **调度线程在导入时启动**（`main.py` 顶层调 `scheduling.start_all()`），因此 **`GUNICORN_WORKERS` 必须为 1**，且 **`gunicorn.conf.py` 不要开 `preload_app`**（会复制 daemon 线程导致 worker 卡死）
-- **磁盘缓存**（`xml_data/`）：`live.xml(.gz)` 每天 02:30 刷新、`aggregated.m3u` 双频率刷新（公开源 6h / 官方源 2h）、`stream_failures.json` 探测失败跨轮记录。改动聚合逻辑后删除 `aggregated.m3u` 再重启验证
+- **调度线程在导入时启动**（`main.py` 顶层调 `scheduling.start_all()`），**调度单实例由文件锁保证**（`core/proc_lock.py`，多 worker / worker 回收自动收敛）；`gunicorn.conf.py` 仍**不要开 `preload_app`**（fork 复制 daemon 线程会导致 worker 卡死）
+- **磁盘缓存**（`xml_data/`）：`live.xml(.gz)` 每天 02:30 刷新（拉取失败不覆盖旧文件）、`aggregated.m3u` 双频率刷新（公开源 6h / 官方源 2h）、`stream_failures.json` 探测失败跨轮记录。**聚合缓存随 `APP_VERSION` 自动失效**：改聚合逻辑 bump 版本再部署即可，无需手动删缓存
 - **监控告警**：常规检测 10 分钟一轮 + 流探测 30 分钟一轮，仅 GMT+8 8:00-24:00 执行；分组分级阈值（河南卫视 90% / 央视 80% / 卫视 20%），卫视不达标仅日志展示；状态翻转才发邮件
 - **所有时间按 GMT+8** 处理，不依赖容器时区
 - **B 站 / 音乐细节**：B 站实现与坑见 `BILIBILI_LIVE.md`，房间管理 API 见 `BILIBILI_ROOMS_API.md`；音乐（ge-whale-music 字段/歌单合并规则）见 AGENTS.md「音乐接入」
@@ -199,7 +199,7 @@ python -m unittest discover -s tests -t .
 ## 注意事项
 
 - 上游 HNTV 接口鉴权 = `timestamp` + `sign` 请求头，`sign = sha256(SECRET_KEY + timestamp)`
-- 项目内 `email/` 目录与标准库 `email` 同名冲突，新代码请勿 `import email`
+- 邮件发送在 `mail_assistant/`（原 `email/` 目录因与标准库同名已改名）；新代码请勿创建与标准库同名的顶层目录
 - 免费公开卫视源可达率天然较低（约 20-40%），聚合已做探测过滤与分组排序优化；央视与河南卫视官方源保持稳定
 - **B 站直播**：接口非官方可能随时改版；未开播房间 `playUrl` 也会返回地址，以实测拉取 m3u8 主清单 200 判定在播；`PUBLIC_BASE_URL` 环境变量需指向播放器可达的地址（容器部署必须覆盖为宿主机映射地址），否则列表里的 B 站频道对播放器不可用
 - **自定义流**：`sources` 表 `type=custom` 的地址不参与可达性探测，由外部转流工具（streamlink/ffmpeg 等）保证可用；转流进程需自行守护（systemd/nssm），本服务只消费其 HLS 地址，见 [DOUYIN_LIVE.md](DOUYIN_LIVE.md)

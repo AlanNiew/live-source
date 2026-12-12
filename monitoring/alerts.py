@@ -1,9 +1,9 @@
-"""邮件告警：HTML 模板渲染与发送（复用 email/send_assistant.py）"""
-import importlib.util
+"""邮件告警：HTML 模板渲染与发送（复用 mail_assistant/ 的 EmailNotifier）"""
 import os
 import time
 
-from config import EMAIL_MODULE_PATH, EMAIL_TEMPLATE_PATH
+from config import EMAIL_TEMPLATE_PATH
+from mail_assistant.send_assistant import EmailNotifier
 
 from core.logger import get_logger
 _logger = get_logger('alerts')
@@ -76,7 +76,10 @@ class AlertUtils:
     @staticmethod
     def send_alert(subject, checks, level='error', extra_info=None):
         """
-        发送 HTML 告警邮件，复用 email/send_assistant.py 的 EmailNotifier
+        发送 HTML 告警邮件，复用 mail_assistant/ 的 EmailNotifier
+        （原 email/ 目录已改名：与标准库 email 同名的目录靠 PEP 420
+        「正则包优先」侥幸共存，但一个 __init__.py 就能引爆，
+        且历史上被迫用绝对路径加载模块——现已恢复正常 import）
         :param subject: 标题
         :param checks: 检测项列表 [{name, status, detail}]
         :param level: error(故障) / info(恢复)
@@ -90,13 +93,6 @@ class AlertUtils:
             if not db.is_alert_enabled(default=True):
                 _logger.info(f"告警已关闭（alert_enabled=false），跳过邮件: [{level}] {subject}")
                 return
-
-            # 项目内的 email/ 目录与 Python 标准库 email 同名会冲突，
-            # 这里用 importlib 从绝对路径加载，绕开命名冲突
-            spec = importlib.util.spec_from_file_location('send_assistant', EMAIL_MODULE_PATH)
-            send_module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(send_module)
-            EmailNotifier = send_module.EmailNotifier
 
             email_addr = os.environ.get('email', '').strip()
             email_pwd = os.environ.get('password', '').strip()

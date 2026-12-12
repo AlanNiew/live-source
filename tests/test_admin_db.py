@@ -301,56 +301,53 @@ class SettingsEffectiveTest(unittest.TestCase):
         self.assertEqual(MonitorScheduler._window_params()['start_hour'], 7)
 
     def test_alert_disabled_skips_send(self):
-        """alert_enabled=false：send_alert 入口直接跳过，不加载发送模块"""
+        """alert_enabled=false：send_alert 入口直接跳过，不构建发送器"""
         from monitoring.alerts import AlertUtils
         db.set_setting('alert_enabled', 'false')
-        with mock.patch('monitoring.alerts.importlib.util.spec_from_file_location') as m:
+        with mock.patch('monitoring.alerts.EmailNotifier') as m:
             AlertUtils.send_alert('测试', [{'name': 'x', 'status': True, 'detail': 'd'}])
         m.assert_not_called()
 
     def _fake_notifier(self):
-        """写一个把收件人追加到文件的假发送模块（跨模块重载持久），返回 (path, 读取函数)"""
+        """构造把收件人追加到文件的假 EmailNotifier（注入 alerts 模块），返回 (类, 读取函数)"""
         rec_path = os.path.join(tempfile.mkdtemp(), 'sends.txt')
-        mod_path = os.path.join(tempfile.mkdtemp(), 'fake_send.py')
-        with open(mod_path, 'w', encoding='utf-8') as f:
-            f.write(
-                "import json\n"
-                f"_REC = {rec_path!r}\n"
-                "class EmailNotifier:\n"
-                "    def __init__(self, **kw):\n"
-                "        pass\n"
-                "    def send(self, to_addrs=None, **kw):\n"
-                "        with open(_REC, 'a', encoding='utf-8') as fh:\n"
-                "            fh.write(json.dumps(list(to_addrs)) + '\\n')\n"
-                "        return True\n")
+
+        class FakeNotifier:
+            def __init__(self, **kw):
+                pass
+
+            def send(self, to_addrs=None, **kw):
+                with open(rec_path, 'a', encoding='utf-8') as fh:
+                    fh.write(json.dumps(list(to_addrs)) + '\n')
+                return True
 
         def read_sent():
             with open(rec_path, encoding='utf-8') as fh:
                 return [json.loads(line) for line in fh if line.strip()]
 
-        return mod_path, read_sent
+        return FakeNotifier, read_sent
 
-    def _send_alert(self, mod_path):
-        """在假发送模块 + 临时邮箱环境下触发一次告警"""
-        from monitoring.alerts import AlertUtils
-        with mock.patch('monitoring.alerts.EMAIL_MODULE_PATH', mod_path), \
+    def _send_alert(self, notifier_cls):
+        """在假发送器 + 临时邮箱环境下触发一次告警"""
+        from monitoring import alerts
+        with mock.patch.object(alerts, 'EmailNotifier', notifier_cls), \
              mock.patch.dict('monitoring.alerts.os.environ',
                              {'email': 'sender@qq.com', 'password': 'pwd'}, clear=True), \
-             mock.patch.object(AlertUtils, 'build_html', return_value='<html>'):
-            AlertUtils.send_alert('测试', [{'name': 'x', 'status': True, 'detail': 'd'}],
-                                  level='error')
+             mock.patch.object(alerts.AlertUtils, 'build_html', return_value='<html>'):
+            alerts.AlertUtils.send_alert(
+                '测试', [{'name': 'x', 'status': True, 'detail': 'd'}], level='error')
 
     def test_alert_recipients_custom(self):
         """alert_recipients 配置了多个邮箱：全部作为收件人"""
-        mod_path, read_sent = self._fake_notifier()
+        notifier_cls, read_sent = self._fake_notifier()
         db.set_setting('alert_recipients', 'a@qq.com, b@163.com')
-        self._send_alert(mod_path)
+        self._send_alert(notifier_cls)
         self.assertEqual(read_sent(), [['a@qq.com', 'b@163.com']])
 
     def test_alert_recipients_fallbacks_to_sender(self):
         """alert_recipients 未配置：收件人回退为发送账号自身"""
-        mod_path, read_sent = self._fake_notifier()
-        self._send_alert(mod_path)
+        notifier_cls, read_sent = self._fake_notifier()
+        self._send_alert(notifier_cls)
         self.assertEqual(read_sent(), [['sender@qq.com']])
 
     def test_check_m3u_uses_db_threshold(self):
