@@ -396,6 +396,13 @@ class AggregatorUtils:
         并发探测多线路候选，只保留本轮实测可达的线路（选中地址优先、保持顺序）。
         客户端会自动切换线路，所以绝不把死链写进线路表（否则每次换线都要等
         客户端 15s 加载超时）；全部不可达时保留首路作为静态兜底，交给两轮淘汰。
+
+        细节：
+        - 每台首路是 `choose_reachable` 刚探测通过的选中地址，不再重复探测
+          （并发探测偶发超时会把刚验证过的首路误杀，导致 CCTV-5+/17 等失去首选）；
+        - 内置候选（config.BUILTIN_CHANNELS）优先探测，失败后再重试一次
+          （它们是抓帧核实过的可信链路，偶发超时不应直接被剔除；公开源死链不重试）；
+        - 公开源候选数量多，放在内置候选之后探测，避免挤占关键线路的探测窗口。
         :param line_candidates: key -> [url, ...]
         :param probe: 探测函数（测试可注入），默认严格口径 + 多线路探测超时
         :return: key -> [可达 url, ...]（至少一路）
@@ -408,23 +415,38 @@ class AggregatorUtils:
                 timeout=STREAM_LINE_PROBE_TIMEOUT,
             )
         )
+        curated_urls = {item["url"] for item in BUILTIN_CHANNELS}
+        # 每台首路=选中地址（已由 choose_reachable 探测通过），只探测其余备选
         flat = [
-            (key, url) for key, urls in line_candidates.items() for url in urls
+            (key, url)
+            for key, urls in line_candidates.items()
+            for url in urls[1:]
         ]
         if not flat:
-            return {}
-        with ThreadPoolExecutor(max_workers=STREAM_CHECK_CONCURRENCY) as ex:
-            results = list(ex.map(lambda item: probe(item[1]), flat))
-        grouped = {}
-        for (key, url), ok in zip(flat, results):
-            grouped.setdefault(key, []).append((url, bool(ok)))
+            return {key: urls[:1] for key, urls in line_candidates.items()}
+        # 内置可信候选优先探测
+        flat.sort(key=lambda item: 0 if item[1] in curated_urls else 1)
+
+        def _run(items):
+            with ThreadPoolExecutor(max_workers=STREAM_CHECK_CONCURRENCY) as ex:
+                oks = list(ex.map(lambda item: probe(item[1]), items))
+            return {item: bool(ok) for item, ok in zip(items, oks)}
+
+        res_map = _run(flat)
+        # 内置候选第一次失败：再给一次机会（并发抖动/瞬时超时）
+        retry = [
+            item for item in flat if item[1] in curated_urls and not res_map.get(item)
+        ]
+        if retry:
+            res_map.update(_run(retry))
+
         lines = {}
-        for key, pairs in grouped.items():
-            reachable = [url for url, ok in pairs if ok]
-            if reachable:
-                lines[key] = reachable[:STREAM_LINE_MAX]
-            else:
-                lines[key] = [pairs[0][0]]
+        for key, urls in line_candidates.items():
+            reachable = [urls[0]]
+            for url in urls[1:]:
+                if res_map.get((key, url)):
+                    reachable.append(url)
+            lines[key] = reachable[:STREAM_LINE_MAX]
         return lines
 
     @staticmethod
