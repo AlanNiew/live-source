@@ -57,10 +57,18 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 ## 聚合逻辑（core/sources.py + core/aggregator.py）
 
 - `PUBLIC_M3U_SOURCES` 五个公开源（iptv-org / hujingguang / wwb521-jsdelivr / vbskycn 直连 / vbskycn-jsdelivr 镜像）；`filter_and_translate` 只保留央视开路频道（`CCTV_NAME_MAP`）+ 含"卫视"的频道，其余全过滤；CCTV 名称先经 `cctv_std_name` 归一化（`CCTV5`/`CCTV5+`/`CCTV4K`/`中央电视台13套` 等变体都能识别，不在白名单的频道仍丢弃）
-- 同名多来源按地址质量择优：无签名域名(3) > 公网IP/签名域名(2) > 疑似运营商内网 IP(1)（`score_url` / `CARRIER_IP_PREFIXES`），再比分辨率；`112./120./218.` 前缀含公网可达 CDN，已从内网前缀剔除
+- 同名多来源按地址质量择优：**内置可信优先级(`_priority`) > 无签名域名(3) > 公网IP/签名域名(2) > 疑似运营商内网 IP(1)（`score_url` / `CARRIER_IP_PREFIXES`）> 分辨率**；`112./120./218.` 前缀含公网可达 CDN，已从内网前缀剔除。`BUILTIN_CHANNELS` 条目可带 `priority`（3=首选可信 / 2=已验证 / 1=保底 / 公开源默认 0），经 `_builtin_channels` 注入 `_priority` + `_curated`；排序见 `rank_public`
+- **多线路输出（2026-12-16 起，客户端自动换线）**：`/api/live.m3u8` 对同一频道输出**多行同名 `#EXTINF`**（每路一行，属性/分组/显示名完全一致），播放端 mytv-android 的 `M3uIptvParser` 会把同名合并为 `urlList`，`LineSwitchingPolicy` 在播放错误/二次断流时自动切下一路并记忆可播域名。`prepare_public_channels` 在择优后调用 `_build_line_candidates` + `_probe_line_candidates`：选中地址居首，候选最多 `STREAM_LINE_PROBE_MAX`(6) 路、每路 4s 严格探测，**只输出本轮可达线路**（最多 `STREAM_LINE_MAX`(5) 路），全部不可达保留首路兜底；`_lines` 随频道缓存进 `public_channels.json`。**选中地址来自内置池时线路表只用内置候选，不混入公开源旧域名**（客户端可播域名记忆会优先命中旧域名，哪怕它已慢/将死）。线路数≠频道数：日志/事件/监控/`check_m3u` 一律用 `SourceUtils.count_channels()` 按频道名去重计数
 - **探测择优**（`rank_public` + `choose_reachable`）：同台多路候选按上述规则排序后逐路探测（同 URL 先去重，镜像源不浪费探测次数），最多试 `PUBLIC_SELECT_PROBE_TRIES`（**默认 7**，环境变量可覆盖、线上调参不必重建镜像）路，首个可达即用；全部不可达才回退静态最优。深度 7 的依据：2026-12-11 生产实测死链会占满 top-3（tvbox6 停靠域名拿满 3 分、尸链带分辨率标注压位），活链最深被压到 #7——只按静态评分选会让「首选地址已失效、备选还能播」的频道整台丢失（CCTV-5/5+ 曾长期缺台）
 - 实测收益（2026-12，同一份三源数据）：旧逻辑产出 43 个公开频道（央视 11 + 卫视 32），新逻辑 57 个（央视 19 全量 + 卫视 38）；另有候选源 Guovin/iptv-api 实测**零新增**，故未接入（旧 gd/output 链接已停更勿用；Pages 新地址 https://guovin.github.io/iptv-api/result.m3u 可达但仅央视 18 个、与现有源高度重叠，需冗余备选时手动添加）
-- **内置兜底频道**（`config.BUILTIN_CHANNELS` + `aggregator._builtin_channels`）：CCTV-1..17 每台 2~4 条实测可用地址固化进代码（主力链路 + txiptv 槽位号 `000N`=CCTV-N + bfgd 歌华系列），`prepare_public_channels` 阶段与公开源候选**同池**参与择优/同 URL 去重/两轮淘汰——公开源整批死亡时央视组不会消失，兜底链路死了也会被自然淘汰不永久依赖。2026-12-11 实测：境外中转 74.91.26.218 一夜全灭致 CCTV-1/2/3 从生产列表整台消失，靠公开源无解（同名新地址多为死 IP/HTML 落地页）后引入。兜底链路多为境外接力类地址（会过期），**央视组告警时先跑公开源收集新链路补充进 BUILTIN_CHANNELS，而不是删列表**
+- **内置兜底 + 首选链路**（`config.BUILTIN_CHANNELS` + `aggregator._builtin_channels`）：CCTV-1..17 每台固化抓帧核实内容、生产机测速后的可信地址，与公开源候选**同池**参与择优/去重/两轮淘汰，但内置带 `_priority` 排前面。2026-12-16 生产排查后换血（**107.150 / 63.141 / 124.165 / 222.169 / 223.78 等抖动/慢中转全部移出央视候选**，避免客户端可播域名记忆继续选中；旧注释里"境外接力类兜底"已淘汰；仅 CCTV-16 暂留慢源 38.75 作备选）：
+  - **cmsrict CDN** `shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-{N}-HQ/G_CCTV-{N}-HQ.m3u8`：CCTV-1..15、17 全量（5+/16 返回空列表不可用）；10s 分片 ~4MB、生产机 3.5~4.8MB/s；抓帧核对 1/2/5/6/7/10/13/17 等
+  - **bfgd 歌华** `120.76.248.139/live/bfgd/4200000{ID}.m3u8`：CCTV-2..15/17/5+（**无 CCTV-1/16**），10 天 356/356 可达、4.8MB/s；ID 经抓帧确认：61=2、62=3、63=4、64=5、65=6、66=8、67=13、127=7、128=9、129=10、130=11、131=12、132=14、133=15、204=17、246=5+
+  - **txiptv** `112.27.5.218:9901` 槽位 `0001..0015`=CCTV-1..15、`0016`=CCTV-5+（0005/0006/0013/0014 该节点 404，不列入）；`221.7.175.154:8445` 的 `1000`=CCTV-1（10 天 46/46 可达）
+  - **CCTV-1 专用备选**：cmsrict、221.7(1000)、112.27(0001)、`45.192.97.170:8880/play/265867.m3u8`、`122.136.195.178:8085/hls/1/index.m3u8`（均抓帧确认是 CCTV-1）
+  - **CCTV-13/14**：另保留 `ali-m-l.cztv.com/channels/lantian/channel21/1080p.m3u8`（CCTV-13，7~8MB/s）与 `event.pull.hebtv.com/jishi/cp2.m3u8`（CCTV-14，4.5~18MB/s）
+  - **CCTV-16**：暂无更快来源，保留 `gmxw.7766.org:808/hls/169` + `38.75...cctv16hd` 双路
+  - **央视组告警时**：先按上面的方法抓帧确认内容 + 生产机测速，再更新 `BUILTIN_CHANNELS`（不要直接删列表；也不要信公开 m3u 的频道名——见已知坑）
 - hntv 官方频道优先级最高，公开源只补充官方没有的频道；分组输出顺序固定 河南卫视 -> 央视 -> 卫视 -> 自定义 -> B站直播
 - **组内顺序是强制规则**（`channel_sort_rank`，聚合输出最后一步统一排序，覆盖层改名/改分组后仍生效）：央视按频道号 CCTV-1..17 升序（5+ 紧随 5，CCTV-4K 殿后，`CCTV-4K 超高清` 不会被误解析成频道 4）；卫视按 `config.SATELLITE_ORDER` 名录（一线台在前），名录外按名称码点殿后；河南卫视/自定义/B站保持写入顺序（官方接口/管理库 sort_order/配置顺序）。任何来源、任何轮次、任何降级路径输出的节目单顺序都必须一致
 - **自定义流**（sources 表 type=custom，外部工具转流如抖音，见 `DOUYIN_LIVE.md`）：不参与探测，按名去重补充进聚合，分组「自定义」
@@ -71,7 +79,7 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 
 - 默认自检地址 `localhost:5002`（monitor 跑在容器内部，用 gunicorn 监听端口；宿主机映射端口 `15002` 在容器内连不上）。若未来加 nginx 反代，需设 `MONITOR_HEALTH_URL` 等环境变量指向反代入口
 - `MIN_CHANNEL_COUNT=30`：正常聚合约 70 频道，若公开源全挂只剩 hntv 约 15，会触发告警
-- 常规检测 10 分钟一轮（health/m3u 列表/epg）；EPG 检测除「可下载且非空」外还校验**本地缓存新鲜度**（`EPG_STALE_HOURS` 默认 26h，超龄判异常——EPG 拉取失败时旧文件被保留，不能只看非空）；**低频全量流探测**每 30 分钟并发探测列表里所有流（GET+Range 读少量字节，200/206 算可达，网页/JSON 响应不算——同 probing.py 的假可达甄别），独立状态机
+- 常规检测 10 分钟一轮（health/m3u 列表/epg）；EPG 检测除「可下载且非空」外还校验**本地缓存新鲜度**（`EPG_STALE_HOURS` 默认 26h，超龄判异常——EPG 拉取失败时旧文件被保留，不能只看非空）；**低频全量流探测**每 30 分钟并发探测列表里所有线路（GET+Range 读少量字节，200/206 算可达，网页/JSON 响应不算——同 probing.py 的假可达甄别），独立状态机。**多线路口径**：`fetch_m3u_groups` 仍按行返回全部线路；`run_stream_check_once` 按 `(group, name)` 合并，**任一路可达即频道可达**（与客户端自动换线后的实际观感一致；`stream_check_history` 仍逐线路落库），分组可达率/不可达明细按频道粒度；`check_m3u` 频道数用 `SourceUtils.count_channels` 去重
 - **分组分级阈值**：河南卫视 90% / 央视 80% / 卫视 20%（`GROUP_HEALTH_RATIOS`）；邮件告警只看重要组（`ALERT_GROUPS`），卫视不达标仅日志展示；聚合列表拉取失败视为系统性故障仍告警
 - **检测时段**：仅 GMT+8 8:00-24:00 检测，0:00-7:59 两个循环都休眠到下一个 8:00（`_window_wait_seconds`，按 GMT+8 判断，不依赖容器时区）
 - 邮件模板在 `templates/email_alert.html`（占位符填充，`monitoring/alerts.py:build_html`）
@@ -97,6 +105,9 @@ HNTV（河南电视台）直播 API 服务：Flask 封装 HNTV 官方接口 + �
 - 管理 API 自带表自愈：`/api/admin/music/*` 进入时检查 `music_account`/`music_playlists` 是否存在，缺失就重跑 `db.init_db()`（老库升级、只读卷导致启动建表失败时，读接口会静默返回空列表，看起来像配置全丢）。GET 响应带 `db_ready`/`music_tables_ready` 供页面提示
 
 ## 已知坑
+
+- **公开 m3u 的频道名不可信，央视链路必须抓帧核实**：2026-12-16 实测 `yoursmile66/TVBox`、`mcp2016/TVBox` 等列表把 bfgd `4200000489/484/488` 标成 CCTV-1，抓帧分别是**西藏卫视 / 凤凰卫视资讯台 / …**；`223.78.65.165:9901/tsfile/live/0006` 被 vbskycn/Guovin 标成 CCTV-5+，而 txiptv 124.165 的 `0006` 抓帧是 CCTV-6（5+ 在 112.27 是 `0016`）。换源前按 `ffmpeg -i <m3u8> -frames:v 1 frame.jpg` 抽帧看台标，并在生产机上测 512KB 实际下载速度（5.5MB/5s 的 txiptv 流需 ~1.1MB/s；124.165 实测仅 0.25~0.29MB/s 会卡顿，不能只看 1KB 探测可达）
+- **mytv-android 的「可播域名记忆」**：客户端把播放成功线路的 host 记入 `iptvPlayableHostList`，同频道多线路时 `selectUrlIdx` 会**优先选第一个 host 命中的线路**（不是永远选第 1 路），失败/二次断流才拉黑并切下一路。因此一个频道线路表里如果混入旧的抖动域名（107.150、63.141、74.91）或慢域名（124.165），客户端反而会优先选中它；多线路候选必须只放当前可信/可达线路，且 `_build_line_candidates` 对内置池频道不混入公开源旧域名
 
 - 历史坑已拆：项目内曾有 `email/` 目录与 Python 标准库 `email` 同名（靠 PEP 420「正则包优先」侥幸共存，只能 `importlib` 绝对路径加载）。**2026-12-12 已改名为 `mail_assistant/`**，`monitoring/alerts.py` 现正常 `from mail_assistant.send_assistant import EmailNotifier`；新代码禁止再创建与标准库同名的顶层目录
 - 所有日期/定时/EPG 时间戳均按 **GMT+8** 处理（`config.py:GMT8`），不要用本地时区

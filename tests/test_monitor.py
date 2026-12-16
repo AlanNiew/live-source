@@ -88,6 +88,66 @@ class StreamCheckStateMachineTest(unittest.TestCase):
         self.assertEqual(len(self.mails), 1)
         self.assertEqual(self.mails[0]['level'], 'error')
 
+    def test_multiline_channel_ok_if_any_line_reachable(self):
+        """同一频道多线路：首路失败但备选可达 → 频道算可达（客户端会自动换线），不告警"""
+        self.items = [
+            ("http://bad/1a.m3u8", "央视", "CCTV-1 综合"),
+            ("http://ok/1b.m3u8", "央视", "CCTV-1 综合"),
+        ]
+        self.probe_results = {"http://bad/1a.m3u8": False}
+        CheckUtils._stream_last_status = "OK"
+        CheckUtils.run_stream_check_once()
+        self.assertEqual(self.mails, [])
+        self.assertEqual(CheckUtils._stream_last_status, "OK")
+
+    def test_multiline_channel_all_dead_reported_once(self):
+        """同一频道所有线路都不可达：频道只计一次、不可达明细不重复"""
+        self.items = [
+            ("http://bad/1a.m3u8", "央视", "CCTV-1 综合"),
+            ("http://bad/1b.m3u8", "央视", "CCTV-1 综合"),
+            ("http://ok/2.m3u8", "央视", "CCTV-2 财经"),
+        ]
+        self.probe_results = {
+            "http://bad/1a.m3u8": False,
+            "http://bad/1b.m3u8": False,
+        }
+        CheckUtils._stream_last_status = "OK"
+        CheckUtils.run_stream_check_once()
+        self.assertEqual(len(self.mails), 1)
+        self.assertEqual(self.mails[0]['level'], 'error')
+        extra = self.mails[0]['extra_info']
+        self.assertIn('CCTV-1 综合', extra['不可达频道'])
+        self.assertEqual(extra['不可达频道'].count('CCTV-1 综合'), 1)
+        cctv = [
+            c for c in self.mails[0]['checks'] if c['name'].startswith('央视')
+        ][0]
+        self.assertIn('1/2', cctv['detail'], "应按频道粒度统计（2 个频道 1 个可达）")
+
+    def test_check_m3u_counts_unique_channels(self):
+        """多线路列表：同一频道多行 #EXTINF 只算一个频道（阈值不能按行数虚高）"""
+        m3u = (
+            "#EXTM3U\n"
+            '#EXTINF:-1 group-title="央视",CCTV-1 综合\nhttp://a/1.m3u8\n'
+            '#EXTINF:-1 group-title="央视",CCTV-1 综合\nhttp://b/2.m3u8\n'
+            '#EXTINF:-1 group-title="卫视",北京卫视\nhttp://c/3.m3u8\n'
+        )
+        with (
+            mock.patch('monitoring.checks.requests.get') as m,
+            mock.patch.object(CheckUtils, '_min_channel_count', return_value=2),
+        ):
+            m.return_value = mock.Mock(status_code=200, text=m3u)
+            ok, count = CheckUtils.check_m3u()
+        self.assertTrue(ok)
+        self.assertEqual(count, 2, "2 个频道 / 3 行 #EXTINF")
+        with (
+            mock.patch('monitoring.checks.requests.get') as m,
+            mock.patch.object(CheckUtils, '_min_channel_count', return_value=3),
+        ):
+            m.return_value = mock.Mock(status_code=200, text=m3u)
+            ok, count = CheckUtils.check_m3u()
+        self.assertFalse(ok, "2 个频道低于阈值 3，即使有 3 行也不应通过")
+        self.assertEqual(count, 2)
+
 
 if __name__ == '__main__':
     unittest.main()

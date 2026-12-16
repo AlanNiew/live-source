@@ -22,9 +22,10 @@ GMT8 = datetime.timezone(datetime.timedelta(hours=8))
 # ---------------------------------------------------------------- 版本
 # 服务版本标识：/health 会返回，用于快速确认「线上跑的到底是哪一版镜像」
 # （浏览器页面比后端新时 API 会 404，页面表现为一直加载）
-APP_VERSION = os.environ.get("APP_VERSION", "2026.12.12-iptv")
+APP_VERSION = os.environ.get("APP_VERSION", "2026.12.16-iptv")
 # 已上线的功能清单（/health 返回，便于确认部署是否包含音乐等新模块）
-APP_FEATURES = ["music", "bilibili", "admin", "custom"]
+# multiline：/api/live.m3u8 同名频道输出多线路（客户端自动换线），2026-12-16 起
+APP_FEATURES = ["music", "bilibili", "admin", "custom", "multiline"]
 
 # ---------------------------------------------------------------- 认证
 # API 令牌（弱默认值兜底，生产必须显式覆盖）
@@ -99,72 +100,151 @@ PUBLIC_M3U_SOURCES = [
 # 支持环境变量覆盖，线上调参不必重建镜像。
 PUBLIC_SELECT_PROBE_TRIES = int(os.environ.get("PUBLIC_SELECT_PROBE_TRIES", "7"))
 
-# ---------------------------------------------------------------- 内置兜底频道
-# 公开源生态不稳定的兜底：免费源会整批死亡（2026-12-10/11 实测 74.91.26.218 境外
-# 中转一夜全灭，CCTV-1/2/3 因此从聚合列表整台消失），公开 m3u 里同名频道的新地址
-# 又多为死 IP / HTML 落地页。此列表是把公开源里散落的可用链路显式固化：
-# 与公开源候选同池参与「探测择优 / 同 URL 去重 / 两轮淘汰」，死链会被自然剔除、
-# 不会永久依赖；地址均为开发机 + 阿里云上海生产机双网实测可达（2026-12-11 晚）。
-# 注意：境外接力类地址本身也会过期，发现央视组告警时优先跑一遍公开源收集新链路
-# 补充进来，而不是直接删列表。
-# txiptv 直播源两台的槽位规律：/tsfile/live/{NNNN}_1.m3u8 槽位号 = CCTV 频道号
-# （0003=CCTV-3 / 0008=CCTV-8 / 0012=CCTV-12 经 vbskycn 源内具名确认，分片名
-#  live_{N}_*.ts 自洽）；124.165.251.82:85 全 lineup，222.169.85.8:9901 缺 0004/0016。
-# bfgd（歌华）系列 Content-Type 误标 text/html 但首字节 #EXTM3U，属「误标播放列表」，
-# probing 的 #EXT 例外放行；同前缀卫视素材（4200000+节目号，生产实测）：
-# 山东 99 / 河北 108 / 黑龙江 95 / 青海 111 / 海南 473 / 东南 483，留作卫视兜底。
-# 2026-12-12 生产实测补充依据：CCTV-1/2/4 的 107.150/63.141 存在分钟级 200↔302
-# 抖动、38.75 的 cctv11 转无 Location 死跳，故补 txiptv 0001/0002/0004/0010/0011
-# 与 bfgd 4200000246/133/204 作深位兜底。
+# ---------------------------------------------------------------- 多线路（客户端自动换线）
+# 播放端 mytv-android 的 M3U 解析会把「同名 #EXTINF」合并成一个频道的 urlList，
+# 播放错误/二次断流时自动切换到下一路，并记忆可播域名（见客户端
+# M3uIptvParser / LineSwitchingPolicy）。旧版 /api/live.m3u8 每台只输出一条地址，
+# 客户端多线路能力形同虚设：一旦选中的是死链/抖动链（CCTV-1 的 107.150 中转），
+# 就会一直报 ERROR_CODE_IO_NETWORK_CONNECTION_FAILED(2001) 直到下一轮聚合。
+# 现在每个公开频道输出多行：选中地址在首位，其余为聚合时实测可达的备选线路。
+STREAM_LINE_MAX = int(os.environ.get("STREAM_LINE_MAX", "5"))  # 每台最多输出 N 路
+STREAM_LINE_PROBE_MAX = int(os.environ.get("STREAM_LINE_PROBE_MAX", "6"))  # 每台最多探测 N 路候选
+STREAM_LINE_PROBE_TIMEOUT = float(os.environ.get("STREAM_LINE_PROBE_TIMEOUT", "4"))  # 备选线路探测超时（秒）
+
+# ---------------------------------------------------------------- 内置兜底频道 + 首选链路
+# 2026-12-16 生产排查（用户反馈 CCTV-1 播放失败/卡住/网络超时）：
+# 部署列表把 CCTV-1 指向 107.150.60.122 境外中转，该中转连接被重置（开发机 0/5、
+# 上海生产机 0/3）；107.150/63.141/74.91 等免费中转存在分钟级抖动，124.165 等
+# txiptv 节点虽可达但吞吐不足（5.5MB/5s 的 1080p 流需 ~1.1MB/s，实测 0.25~0.29MB/s
+# 会卡顿）。同日逐路「抓帧核实内容 + 生产机测速」后改为下述首选链路：
+# - bfgd（120.76.248.139/live/bfgd/ID.m3u8，歌华源，生产机实测 4.8MB/s，
+#   近 10 天 356/356 可达）：CCTV-2..15/17/5+ 全量，编号已逐台抓帧确认：
+#   61=CCTV2、62=CCTV3、63=CCTV4、64=CCTV5、65=CCTV6、66=CCTV8、67=CCTV13、
+#   127=CCTV7、128=CCTV9、129=CCTV10、130=CCTV11、131=CCTV12、132=CCTV14、
+#   133=CCTV15、204=CCTV17、246=CCTV5+。
+#   ⚠ 公开 m3u 标注为 CCTV1 的 489/484/488 实测分别是 西藏卫视/凤凰资讯/…（抓帧确认），
+#   不是 CCTV-1，严禁再当 CCTV-1 使用；bfgd 当前无 CCTV-1/CCTV-16。
+# - cmsrict CDN（shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-{N}-HQ/...，
+#   2026-12-16 抓帧确认 1/2/5/6/7/10/13/17 内容正确，其余按同规则命名；
+#   生产机实测 3.5~4.8MB/s，10s 分片 ~4MB，带宽需求低）：CCTV-1..15、17；
+#   5+/16 返回空播放列表（不可用）。
+# - txiptv 112.27.5.218:9901（生产机 4.7~5.3MB/s）：槽位 0001..0015=CCTV-1..15、
+#   0016=CCTV-5+（抓帧确认 1/2/3/4/7/8/9/10/11/12/15/16；0005/0006/0013/0014
+#   当前 404，故不列入）；txiptv 221.7.175.154:8445（10 天 46/46 可达，
+#   2.6~2.9MB/s）1000 经抓帧确认 = CCTV-1。
+# - cztv channel21=CCTV-13（7~8MB/s）、hebtv cp2=CCTV-14（4.5~18MB/s）保留为首选/备选。
+# - CCTV-1 另备 45.192.97.170:8880/play/265867.m3u8 与 122.136.195.178:8085/hls/1，
+#   均经抓帧确认是 CCTV-1（生产机 4.7MB/s / 1.85MB/s）。
+# - CCTV-16 暂无更快来源，保留 gmxw 169 与 38.75 双路（历史 8/8、23/23 可达）。
+# priority：3=首选可信（cmsrict/txiptv/bfgd/cztv/hebtv 等）；2=已验证可用；1=保底；
+# 公开源候选默认 0。客户端会优先选择「可播域名记忆」命中的线路，所以抖动/慢源
+# （107.150/63.141/124.165/222.169/223.78/38.75 等）不再进入央视线路表，避免被选中。
 BUILTIN_CHANNELS = [
-    {"name": "CCTV-1 综合", "url": "http://107.150.60.122/live/cctv1hd.m3u8"},
-    {"name": "CCTV-1 综合", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv1hd"},
-    {"name": "CCTV-1 综合",
-     "url": "http://124.165.251.82:85/tsfile/live/0001_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-2 财经", "url": "http://107.150.60.122/live/cctv2hd.m3u8"},
-    {"name": "CCTV-2 财经",
-     "url": "http://124.165.251.82:85/tsfile/live/0002_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-3 综艺", "url": "http://107.150.60.122/live/cctv3hd.m3u8"},
-    {"name": "CCTV-3 综艺",
-     "url": "http://222.169.85.8:9901/tsfile/live/0003_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-4 中文国际", "url": "http://107.150.60.122/live/cctv4hd.m3u8"},
-    {"name": "CCTV-4 中文国际",
-     "url": "http://124.165.251.82:85/tsfile/live/0004_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-5 体育", "url": "http://107.150.60.122/live/cctv5hd.m3u8"},
-    {"name": "CCTV-5+ 体育赛事", "url": "http://107.150.60.122/live/cctv5p.m3u8"},
-    {"name": "CCTV-5+ 体育赛事", "url": "http://107.150.60.122/live/cctv5plushd.m3u8"},
-    {"name": "CCTV-5+ 体育赛事", "url": "http://120.76.248.139/live/bfgd/4200000246.m3u8"},
-    {"name": "CCTV-6 电影", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv6hd"},
-    {"name": "CCTV-7 国防军事", "url": "http://107.150.60.122/live/cctv7hd.m3u8"},
-    {"name": "CCTV-7 国防军事", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv7hd"},
-    {"name": "CCTV-8 电视剧", "url": "http://173.208.212.130:8181/720p/cctv8.m3u8"},
-    {"name": "CCTV-8 电视剧",
-     "url": "http://124.165.251.82:85/tsfile/live/0008_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-9 纪录", "url": "http://107.150.60.122/live/cctv9hd.m3u8"},
-    {"name": "CCTV-9 纪录", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv9hd"},
-    {"name": "CCTV-10 科教", "url": "http://107.150.60.122/live/cctv10hd.m3u8"},
-    {"name": "CCTV-10 科教", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv10hd"},
-    {"name": "CCTV-10 科教",
-     "url": "http://124.165.251.82:85/tsfile/live/0010_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-10 科教",
-     "url": "http://222.169.85.8:9901/tsfile/live/0010_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-11 戏曲",
-     "url": "http://38.75.136.137:98/gslb/dsdqbv/cctv11hd.m3u8?auth=test20251009"},
-    {"name": "CCTV-11 戏曲",
-     "url": "http://124.165.251.82:85/tsfile/live/0011_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-11 戏曲",
-     "url": "http://222.169.85.8:9901/tsfile/live/0011_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-12 社会与法",
-     "url": "http://124.165.251.82:85/tsfile/live/0012_1.m3u8?key=txiptv&playlive=1&authid=0"},
-    {"name": "CCTV-13 新闻", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv13hd"},
-    {"name": "CCTV-14 少儿", "url": "https://event.pull.hebtv.com/jishi/cp2.m3u8"},
-    {"name": "CCTV-14 少儿", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv14hd"},
-    {"name": "CCTV-15 音乐", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv15hd"},
-    {"name": "CCTV-15 音乐", "url": "http://120.76.248.139/live/bfgd/4200000133.m3u8"},
-    {"name": "CCTV-16 奥林匹克",
+    # CCTV-1：cmsrict + 221.7(1000) + 112.27(0001) + 45.192 + 122.136，全部抓帧确认
+    {"name": "CCTV-1 综合", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-1-HQ/G_CCTV-1-HQ.m3u8"},
+    {"name": "CCTV-1 综合", "priority": 3,
+     "url": "http://221.7.175.154:8445/tsfile/live/1000_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-1 综合", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0001_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-1 综合", "priority": 2,
+     "url": "http://45.192.97.170:8880/play/265867.m3u8"},
+    {"name": "CCTV-1 综合", "priority": 2,
+     "url": "http://122.136.195.178:8085/hls/1/index.m3u8"},
+    # CCTV-2..15、17：cmsrict 首选 + bfgd / txiptv / 台网直链备选
+    {"name": "CCTV-2 财经", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-2-HQ/G_CCTV-2-HQ.m3u8"},
+    {"name": "CCTV-2 财经", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000061.m3u8"},
+    {"name": "CCTV-2 财经", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0002_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-3 综艺", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-3-HQ/G_CCTV-3-HQ.m3u8"},
+    {"name": "CCTV-3 综艺", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000062.m3u8"},
+    {"name": "CCTV-3 综艺", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0003_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-4 中文国际", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-4-HQ/G_CCTV-4-HQ.m3u8"},
+    {"name": "CCTV-4 中文国际", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000063.m3u8"},
+    {"name": "CCTV-4 中文国际", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0004_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-5 体育", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-5-HQ/G_CCTV-5-HQ.m3u8"},
+    {"name": "CCTV-5 体育", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000064.m3u8"},
+    {"name": "CCTV-5+ 体育赛事", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000246.m3u8"},
+    {"name": "CCTV-5+ 体育赛事", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0016_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-6 电影", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-6-HQ/G_CCTV-6-HQ.m3u8"},
+    {"name": "CCTV-6 电影", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000065.m3u8"},
+    {"name": "CCTV-7 国防军事", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-7-HQ/G_CCTV-7-HQ.m3u8"},
+    {"name": "CCTV-7 国防军事", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000127.m3u8"},
+    {"name": "CCTV-7 国防军事", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0007_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-8 电视剧", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-8-HQ/G_CCTV-8-HQ.m3u8"},
+    {"name": "CCTV-8 电视剧", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000066.m3u8"},
+    {"name": "CCTV-8 电视剧", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0008_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-9 纪录", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-9-HQ/G_CCTV-9-HQ.m3u8"},
+    {"name": "CCTV-9 纪录", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000128.m3u8"},
+    {"name": "CCTV-9 纪录", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0009_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-10 科教", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-10-HQ/G_CCTV-10-HQ.m3u8"},
+    {"name": "CCTV-10 科教", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000129.m3u8"},
+    {"name": "CCTV-10 科教", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0010_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-11 戏曲", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-11-HQ/G_CCTV-11-HQ.m3u8"},
+    {"name": "CCTV-11 戏曲", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000130.m3u8"},
+    {"name": "CCTV-11 戏曲", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0011_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-12 社会与法", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-12-HQ/G_CCTV-12-HQ.m3u8"},
+    {"name": "CCTV-12 社会与法", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000131.m3u8"},
+    {"name": "CCTV-12 社会与法", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0012_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    {"name": "CCTV-13 新闻", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-13-HQ/G_CCTV-13-HQ.m3u8"},
+    {"name": "CCTV-13 新闻", "priority": 3,
+     "url": "http://ali-m-l.cztv.com/channels/lantian/channel21/1080p.m3u8"},
+    {"name": "CCTV-13 新闻", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000067.m3u8"},
+    {"name": "CCTV-14 少儿", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-14-HQ/G_CCTV-14-HQ.m3u8"},
+    {"name": "CCTV-14 少儿", "priority": 3,
+     "url": "https://event.pull.hebtv.com/jishi/cp2.m3u8"},
+    {"name": "CCTV-14 少儿", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000132.m3u8"},
+    {"name": "CCTV-15 音乐", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-15-HQ/G_CCTV-15-HQ.m3u8"},
+    {"name": "CCTV-15 音乐", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000133.m3u8"},
+    {"name": "CCTV-15 音乐", "priority": 3,
+     "url": "http://112.27.5.218:9901/tsfile/live/0015_1.m3u8?key=txiptv&playlive=1&authid=0"},
+    # CCTV-16 暂无更快来源，保留现有两路（历史可达性 8/8、23/23）
+    {"name": "CCTV-16 奥林匹克", "priority": 2,
+     "url": "http://gmxw.7766.org:808/hls/169/index.m3u8"},
+    {"name": "CCTV-16 奥林匹克", "priority": 2,
      "url": "http://38.75.136.137:98/gslb/dsdqbv/cctv16hd.m3u8?auth=test20251009"},
-    {"name": "CCTV-17 农业农村", "url": "http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv17hd"},
-    {"name": "CCTV-17 农业农村", "url": "http://120.76.248.139/live/bfgd/4200000204.m3u8"},
+    {"name": "CCTV-17 农业农村", "priority": 3,
+     "url": "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-17-HQ/G_CCTV-17-HQ.m3u8"},
+    {"name": "CCTV-17 农业农村", "priority": 3,
+     "url": "http://120.76.248.139/live/bfgd/4200000204.m3u8"},
 ]
 
 # 聚合刷新间隔（秒）——公开源部分每 6 小时刷新一次（含探测过滤）

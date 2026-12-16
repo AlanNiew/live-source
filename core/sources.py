@@ -136,6 +136,22 @@ class SourceUtils:
         return channels
 
     @staticmethod
+    def count_channels(m3u_text):
+        """
+        统计 m3u 中的「频道数」（按 EXTINF 行末尾频道名去重）。
+        多线路输出时同一频道会有多行 #EXTINF（每路一行），直接 count('#EXTINF')
+        会把线路数当频道数；健康检查/聚合日志/监控阈值都应使用本方法。
+        :param m3u_text: m3u 原始文本
+        :return: 去重后的频道数
+        """
+        names = set()
+        for line in (m3u_text or "").splitlines():
+            line = line.strip()
+            if line.startswith("#EXTINF"):
+                names.add(line.rsplit(",", 1)[-1].strip())
+        return len(names)
+
+    @staticmethod
     def extract_resolution(name):
         """
         从频道名提取分辨率数值，用于同台多分辨率时选最高清

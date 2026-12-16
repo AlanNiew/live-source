@@ -8,7 +8,7 @@
 
 基于 Flask 的河南电视台（HNTV）直播 API 服务，提供：
 
-- **多源聚合直播列表**：HNTV 官方源 + 3 个公开 m3u 源 + B 站直播 + 自定义流（外部转流）
+- **多源聚合直播列表**：HNTV 官方源 + 5 个公开 m3u 源 + B 站直播 + 自定义流（外部转流）；同一频道多线路输出（同名多行 `#EXTINF`，客户端自动换线）
 - **EPG 节目单**：XML / gzip 两版，每日 GMT+8 02:30 刷新
 - **B 站直播代理**：m3u8 主清单重写 + 分片反代（绕开 B 站 CDN 防盗链）
 - **网易云音乐元数据**：搜索 / 歌单 / 播放地址 / 歌词，转发自建 ge-whale-music 接口
@@ -64,13 +64,15 @@ python -m unittest discover -s tests -t .
 | 端点 | 认证 | 说明 |
 |---|---|---|
 | `GET /health` | 无 | 健康检查，返回 `{"status": "healthy"}` |
-| `GET /api/live.m3u8` | 无 | **多源聚合直播列表**（播放器主用，`application/x-mpegURL`，进程内缓存 10 分钟） |
+| `GET /api/live.m3u8` | 无 | **多源聚合直播列表**（播放器主用，`application/x-mpegURL`，进程内缓存 10 分钟）。**多线路约定**：同一频道输出多行同名 `#EXTINF`（每路一行，属性/分组/显示名相同），播放端 mytv-android 会把同名合并为 `urlList` 并在失败/断流时自动换线；线路数上限 5（`STREAM_LINE_MAX`），只输出聚合时实测可达的候选 |
 | `GET /api/live.xml` | 无 | EPG 节目单 XML（读磁盘缓存，每日 02:30 刷新） |
 | `GET /api/live.xml.gz` | 无 | EPG gzip 压缩版（以附件下载；文件不存在时现场生成） |
 | `GET /api/proxy` | Bearer | 代理 HNTV 官方直播列表，返回 `{status, data, status_code}` |
 | `GET /api/generate-sign` | Bearer | 生成上游签名，返回 `{timestamp, sign}`（调试用） |
 
 聚合列表分组顺序固定：`河南卫视` → `央视` → `卫视` → `自定义` → `B站直播`。
+
+> 多线路说明：解析 M3U 时不要按「行数」当频道数（同一频道会重复多行 `#EXTINF`），应按 `#EXTINF` 末尾频道名去重（服务端 `SourceUtils.count_channels` / 监控 `check_m3u` 已按此口径）；客户端按频道名分组后顺序即线路优先级。
 
 ### B 站直播
 

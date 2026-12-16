@@ -25,6 +25,9 @@ from config import (
     STREAM_CHECK_CONCURRENCY,
     STREAM_FAILURES_PATH,
     STREAM_FAIL_LIMIT,
+    STREAM_LINE_MAX,
+    STREAM_LINE_PROBE_MAX,
+    STREAM_LINE_PROBE_TIMEOUT,
     STREAM_PROBE_UA_LOOSE,
 )
 from core.atomic_io import atomic_write_text
@@ -263,9 +266,19 @@ class AggregatorUtils:
             bucket.append(
                 (ch, SourceUtils.score_url(ch["url"]), ch.get("_resolution", 0))
             )
-        # 地址质量优先，其次分辨率；同分保持源内原始顺序（稳定）
+        # 优先级（内置可信链路）> 地址质量 > 分辨率；同分保持源内原始顺序（稳定）。
+        # 内置链路带 _priority（见 config.BUILTIN_CHANNELS），公开源候选默认 0；
+        # 这样「抓帧核实过内容 + 生产机测过速」的 CCTV 首选链路会排在公开源前，
+        # 避免死链/抖动中转（74.91、107.150、63.141 等）压过可信源。
         for cands in ranked.values():
-            cands.sort(key=lambda item: (item[1], item[2]), reverse=True)
+            cands.sort(
+                key=lambda item: (
+                    item[0].get("_priority", 0),
+                    item[1],
+                    item[2],
+                ),
+                reverse=True,
+            )
         return ranked
 
     @staticmethod
@@ -348,6 +361,71 @@ class AggregatorUtils:
         with ThreadPoolExecutor(max_workers=STREAM_CHECK_CONCURRENCY) as ex:
             chosen = list(ex.map(pick, keys))
         return dict(zip(keys, chosen))
+
+    @staticmethod
+    def _build_line_candidates(ranked, best):
+        """
+        为多线路输出构造每台候选线路（选中地址在首位，最多 STREAM_LINE_PROBE_MAX 路）。
+
+        规则（配合客户端 mytv-android 的「同名 #EXTINF 合并多线路 + 可播域名记忆」）：
+        - 选中地址来自内置可信池（_curated）时，只用内置候选，不混入公开源候选：
+          公开源里同一台的旧域名（如 74.91/69.30/tvbox6）可能仍留在客户端可播域名
+          记忆里，一旦混入线路表，客户端会优先选中它们（哪怕当前已变慢/将死）。
+        - 选中地址来自公开源（说明内置候选本轮全不可达）时，才用公开源候选补线路。
+        - 返回 key -> [url, ...]（按排名顺序、选中地址优先、去重）。
+        """
+        lines = {}
+        for key, (ch, _score, _res) in best.items():
+            cands = ranked.get(key, [])
+            chosen_url = ch["url"]
+            curated = [c[0]["url"] for c in cands if c[0].get("_curated")]
+            if curated and chosen_url in curated:
+                urls = curated
+            else:
+                urls = [c[0]["url"] for c in cands]
+            ordered = []
+            for url in [chosen_url] + urls:
+                if url and url not in ordered:
+                    ordered.append(url)
+            lines[key] = ordered[:STREAM_LINE_PROBE_MAX]
+        return lines
+
+    @staticmethod
+    def _probe_line_candidates(line_candidates, probe=None):
+        """
+        并发探测多线路候选，只保留本轮实测可达的线路（选中地址优先、保持顺序）。
+        客户端会自动切换线路，所以绝不把死链写进线路表（否则每次换线都要等
+        客户端 15s 加载超时）；全部不可达时保留首路作为静态兜底，交给两轮淘汰。
+        :param line_candidates: key -> [url, ...]
+        :param probe: 探测函数（测试可注入），默认严格口径 + 多线路探测超时
+        :return: key -> [可达 url, ...]（至少一路）
+        """
+        probe = probe or (
+            lambda url: probe_stream(
+                url,
+                accept_403=False,
+                user_agent=STREAM_PROBE_UA_LOOSE,
+                timeout=STREAM_LINE_PROBE_TIMEOUT,
+            )
+        )
+        flat = [
+            (key, url) for key, urls in line_candidates.items() for url in urls
+        ]
+        if not flat:
+            return {}
+        with ThreadPoolExecutor(max_workers=STREAM_CHECK_CONCURRENCY) as ex:
+            results = list(ex.map(lambda item: probe(item[1]), flat))
+        grouped = {}
+        for (key, url), ok in zip(flat, results):
+            grouped.setdefault(key, []).append((url, bool(ok)))
+        lines = {}
+        for key, pairs in grouped.items():
+            reachable = [url for url, ok in pairs if ok]
+            if reachable:
+                lines[key] = reachable[:STREAM_LINE_MAX]
+            else:
+                lines[key] = [pairs[0][0]]
+        return lines
 
     @staticmethod
     def _get_custom_channels():
@@ -452,8 +530,11 @@ class AggregatorUtils:
             )
         )
 
-        # 生成 m3u 文本
+        # 生成 m3u 文本：同一频道输出多行 #EXTINF（每路一行，名称/分组/属性完全一致），
+        # 播放端 mytv-android 会把同名 #EXTINF 合并成多线路 urlList，失败自动换线；
+        # 单线路频道（官方源/自定义流/B 站/仅一条候选）保持旧格式一行。
         m3u_content = "#EXTM3U\n\n"
+        line_count = 0
         for key in order:
             ch = merged[key]
             # tvg-id/tvg-name 取值：hntv 官方频道用 cid（str 兜底 name），公开源频道用其 tvg_name
@@ -461,17 +542,28 @@ class AggregatorUtils:
                 tvg_id = str(ch["cid"]) if ch["cid"] is not None else ch["name"]
             else:
                 tvg_id = ch["tvg_name"]
-            m3u_content += (
-                f'#EXTINF:-1 tvg-id="{tvg_id}" tvg-name="{tvg_id}" '
-                f'group-title="{ch["group_title"]}",{ch["name"]}\n'
-                f"{ch['url']}\n\n"
-            )
+            urls = ch.get("_lines") or [ch["url"]]
+            seen = set()
+            uniq_urls = []
+            for url in urls:
+                if url and url not in seen:
+                    seen.add(url)
+                    uniq_urls.append(url)
+            if not uniq_urls:
+                uniq_urls = [ch["url"]]
+            for url in uniq_urls:
+                m3u_content += (
+                    f'#EXTINF:-1 tvg-id="{tvg_id}" tvg-name="{tvg_id}" '
+                    f'group-title="{ch["group_title"]}",{ch["name"]}\n'
+                    f"{url}\n\n"
+                )
+                line_count += 1
 
         _log(
             f"聚合完成：hntv {len(hntv_channels)} 个 + 公开补充 "
             f"{len(merged) - len(hntv_channels) - len(bilibili_channels) - len(custom_channels)} 个 + "
             f"自定义 {len(custom_channels)} 个 + B站直播 {len(bilibili_channels)} 个 = "
-            f"共 {len(merged)} 个频道"
+            f"共 {len(merged)} 个频道（多线路合计 {line_count} 路）"
         )
         return m3u_content
 
@@ -564,10 +656,10 @@ class AggregatorUtils:
     @staticmethod
     def _builtin_channels():
         """
-        内置兜底频道（config.BUILTIN_CHANNELS）：CCTV 开路频道的保底候选池。
-        免费公开源会整批死亡（2026-12-11 实测境外中转一夜全灭导致 CCTV-1/2/3
-        从聚合列表消失），这些与公开源同池参与探测择优/两轮淘汰的死链兜底，
-        保证央视组在任何一轮都不会整组消失
+        内置兜底 + 首选链路（config.BUILTIN_CHANNELS）：CCTV 开路频道的可信候选池。
+        带 _curated 标记（多线路输出只取内置候选，不混入公开源旧域名），
+        带 _priority（排名压过公开源候选，避免死链/抖动中转被选中）；
+        仍与公开源同池参与探测择优/两轮淘汰，死链会被自然剔除。
         :return: 频道 dict 列表（与公开源频道同构）
         """
         return [
@@ -577,6 +669,8 @@ class AggregatorUtils:
                 "group_title": "央视",
                 "url": item["url"],
                 "_resolution": 0,
+                "_priority": item.get("priority", 0),
+                "_curated": True,
             }
             for item in BUILTIN_CHANNELS
         ]
@@ -584,7 +678,8 @@ class AggregatorUtils:
     @staticmethod
     def prepare_public_channels():
         """
-        准备公开源频道：拉源 -> 过滤中文化 -> 并入内置兜底 -> 同台排序 -> 探测择优 -> 探测过滤
+        准备公开源频道：拉源 -> 过滤中文化 -> 并入内置兜底 -> 同台排序 -> 探测择优
+        -> 多线路候选探测 -> 探测过滤
         :return: 过滤后的公开频道 dict 列表
         """
         public_channels = SourceUtils.fetch_all_public_channels()
@@ -594,7 +689,17 @@ class AggregatorUtils:
         # 同台多路候选按质量排序，再逐路探测选出「真的能播」的那一条
         ranked = AggregatorUtils.rank_public(public_channels)
         best = AggregatorUtils.choose_reachable(ranked)
-        best_list = [ch for ch, _score, _res in best.values()]
+        # 多线路：为每台挑出本轮可达的备选线路（客户端按同名合并、失败自动换线）
+        line_candidates = AggregatorUtils._build_line_candidates(ranked, best)
+        lines_map = AggregatorUtils._probe_line_candidates(line_candidates)
+        best_list = []
+        for key, (ch, _score, _res) in best.items():
+            urls = lines_map.get(key) or [ch["url"]]
+            if urls[0] != ch["url"]:
+                # 选中地址本轮探测失败、备选里存在可达线路：以首条可达线路为准，
+                # 让 filter_unreachable / 监控与客户端实际首播线路保持一致
+                ch = dict(ch, url=urls[0])
+            best_list.append(dict(ch, _lines=urls))
         return AggregatorUtils.filter_unreachable(best_list)
 
     @staticmethod
@@ -720,7 +825,7 @@ class AggregatorUtils:
                 db.record_event(
                     "INFO",
                     "aggregator",
-                    f"聚合完成: 共 {m3u_content.count('#EXTINF')} 个频道已保存",
+                    f"聚合完成: 共 {SourceUtils.count_channels(m3u_content)} 个频道已保存",
                 )
             except Exception:
                 pass
@@ -790,7 +895,7 @@ class AggregatorUtils:
                 db.record_event(
                     "INFO",
                     "aggregator",
-                    f"官方源刷新完成: 共 {m3u_content.count('#EXTINF')} 个频道",
+                    f"官方源刷新完成: 共 {SourceUtils.count_channels(m3u_content)} 个频道",
                 )
             except Exception:
                 pass

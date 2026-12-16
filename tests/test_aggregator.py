@@ -6,7 +6,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-from config import BUILTIN_CHANNELS, PUBLIC_SELECT_PROBE_TRIES, XML_DATA_DIR
+from config import (
+    BUILTIN_CHANNELS,
+    PUBLIC_SELECT_PROBE_TRIES,
+    STREAM_LINE_MAX,
+    STREAM_LINE_PROBE_MAX,
+    XML_DATA_DIR,
+)
 from core.aggregator import AggregatorUtils
 from core.sources import SourceUtils
 
@@ -515,7 +521,8 @@ class BuiltinChannelsTest(unittest.TestCase):
             )
 
     def test_builtin_merged_as_same_pool_candidates(self):
-        """内置频道与公开源同台候选合并：不覆盖公开源、保留多路备选"""
+        """内置频道与公开源同台候选合并：不覆盖公开源、保留多路备选；
+        内置可信链路带 _priority，排在公开源旧候选之前"""
         public = [
             {
                 "name": "CCTV-1 综合",
@@ -530,9 +537,41 @@ class BuiltinChannelsTest(unittest.TestCase):
         urls = [c[0]["url"] for c in ranked["CCTV-1 综合"]]
         self.assertIn("http://pub/cctv1.m3u8", urls, "公开源候选不得被内置覆盖")
         self.assertIn(
-            "http://107.150.60.122/live/cctv1hd.m3u8", urls, "内置兜底应并入候选"
+            "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-1-HQ/G_CCTV-1-HQ.m3u8",
+            urls,
+            "内置首选链路应并入候选",
         )
         self.assertGreaterEqual(len(ranked["CCTV-1 综合"]), 3)
+        self.assertLess(
+            urls.index(
+                "http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-1-HQ/G_CCTV-1-HQ.m3u8"
+            ),
+            urls.index("http://pub/cctv1.m3u8"),
+            "内置可信链路（_priority>0）应排在公开源候选之前",
+        )
+
+    def test_builtin_has_no_flaky_relays(self):
+        """2026-12-16：抖动/慢中转已移出央视候选，防止客户端可播域名记忆继续选中"""
+        urls = [c["url"] for c in BUILTIN_CHANNELS]
+        for bad in ("107.150.", "63.141.", "74.91.", "124.165.", "222.169.", "223.78."):
+            self.assertFalse(any(bad in u for u in urls), f"BUILTIN 不应再含 {bad}")
+
+    def test_cctv1_curated_sources_are_verified(self):
+        """CCTV-1 首选链路为抓帧核实的 cmsrict/221.7/112.27 等；bfgd 489 不是 CCTV-1"""
+        c1 = [c for c in BUILTIN_CHANNELS if c["name"] == "CCTV-1 综合"]
+        urls = [c["url"] for c in c1]
+        self.assertTrue(any("cmsrict.com/gitv_live/G_CCTV-1-HQ" in u for u in urls))
+        self.assertTrue(
+            any("221.7.175.154:8445/tsfile/live/1000_1.m3u8" in u for u in urls)
+        )
+        self.assertTrue(
+            any("112.27.5.218:9901/tsfile/live/0001_1.m3u8" in u for u in urls)
+        )
+        self.assertFalse(
+            any("bfgd" in u for u in urls),
+            "公开 m3u 标注为 CCTV1 的 bfgd 489/484/488 实测是别的频道",
+        )
+        self.assertTrue(all(c.get("priority", 0) >= 2 for c in c1))
 
     def test_choose_reachable_default_probe_is_strict(self):
         """择优默认探测必须走严格口径（与监控一致），403 不再被选入列表"""
@@ -542,6 +581,156 @@ class BuiltinChannelsTest(unittest.TestCase):
         with mock.patch("core.aggregator.probe_stream", return_value=False) as probe_mock:
             AggregatorUtils.choose_reachable(ranked)
         self.assertEqual(probe_mock.call_args.kwargs.get("accept_403"), False)
+
+
+class MultiLineTest(unittest.TestCase):
+    """多线路输出：同频道多行 #EXTINF（客户端合并 urlList、失败自动换线）；
+    线路候选只保留本轮可达地址，内置可信池优先且不混入公开源旧域名"""
+
+    @staticmethod
+    def _ch(name, group, url="http://x/1.m3u8", lines=None, **kw):
+        ch = {"name": name, "url": url, "group_title": group, "tvg_name": name}
+        if lines is not None:
+            ch["_lines"] = lines
+        ch.update(kw)
+        return ch
+
+    def test_aggregate_emits_multiple_lines_same_channel(self):
+        ch = self._ch(
+            "CCTV-1 综合",
+            "央视",
+            "http://a/1.m3u8",
+            lines=["http://a/1.m3u8", "http://b/2.m3u8", "http://c/3.m3u8"],
+        )
+        m3u = AggregatorUtils.aggregate_m3u([], [ch])
+        self.assertEqual(m3u.count("#EXTINF"), 3)
+        self.assertEqual(m3u.count('tvg-id="CCTV-1 综合"'), 3)
+        self.assertEqual(m3u.count('group-title="央视",CCTV-1 综合'), 3)
+        # 三行同名 EXTINF 紧跟各自 URL，顺序与 _lines 一致（客户端按 name 合并为 urlList）
+        blocks = [
+            line
+            for line in m3u.split("\n\n")
+            if line.startswith("#EXTINF")
+        ]
+        self.assertEqual(
+            [b.splitlines()[-1] for b in blocks],
+            ["http://a/1.m3u8", "http://b/2.m3u8", "http://c/3.m3u8"],
+        )
+
+    def test_single_line_channel_keeps_single_block(self):
+        m3u = AggregatorUtils.aggregate_m3u([], [self._ch("北京卫视", "卫视")])
+        self.assertEqual(m3u.count("#EXTINF"), 1)
+
+    def test_build_line_candidates_curated_only(self):
+        """选中地址来自内置池时：只输出内置候选，公开源旧域名不混入"""
+        ranked = AggregatorUtils.rank_public(
+            [
+                {
+                    "name": "CCTV-1 综合",
+                    "url": "http://pub/old.m3u8",
+                    "tvg_name": "CCTV-1 综合",
+                    "group_title": "央视",
+                },
+                {
+                    "name": "CCTV-1 综合",
+                    "url": "http://curated/a.m3u8",
+                    "tvg_name": "CCTV-1 综合",
+                    "group_title": "央视",
+                    "_priority": 3,
+                    "_curated": True,
+                },
+                {
+                    "name": "CCTV-1 综合",
+                    "url": "http://curated/b.m3u8",
+                    "tvg_name": "CCTV-1 综合",
+                    "group_title": "央视",
+                    "_priority": 2,
+                    "_curated": True,
+                },
+            ]
+        )
+        best = AggregatorUtils.choose_reachable(ranked, probe=lambda u: True)
+        lines = AggregatorUtils._build_line_candidates(ranked, best)
+        self.assertEqual(
+            lines["CCTV-1 综合"], ["http://curated/a.m3u8", "http://curated/b.m3u8"]
+        )
+
+    def test_build_line_candidates_public_fallback_when_curated_dead(self):
+        """内置候选本轮全不可达、选中公开源地址时：线路表才使用公开源候选"""
+        ranked = AggregatorUtils.rank_public(
+            [
+                {
+                    "name": "CCTV-1 综合",
+                    "url": "http://pub/1.m3u8",
+                    "tvg_name": "CCTV-1 综合",
+                    "group_title": "央视",
+                },
+                {
+                    "name": "CCTV-1 综合",
+                    "url": "http://curated/a.m3u8",
+                    "tvg_name": "CCTV-1 综合",
+                    "group_title": "央视",
+                    "_priority": 3,
+                    "_curated": True,
+                },
+            ]
+        )
+        best = AggregatorUtils.choose_reachable(
+            ranked, probe=lambda u: u == "http://pub/1.m3u8"
+        )
+        lines = AggregatorUtils._build_line_candidates(ranked, best)
+        self.assertEqual(lines["CCTV-1 综合"][0], "http://pub/1.m3u8")
+        self.assertIn("http://curated/a.m3u8", lines["CCTV-1 综合"])
+
+    def test_probe_line_candidates_filters_unreachable(self):
+        lines = AggregatorUtils._probe_line_candidates(
+            {"A": ["http://a/1.m3u8", "http://dead/2.m3u8", "http://c/3.m3u8"]},
+            probe=lambda u: "dead" not in u,
+        )
+        self.assertEqual(lines["A"], ["http://a/1.m3u8", "http://c/3.m3u8"])
+
+    def test_probe_line_candidates_all_dead_keeps_first(self):
+        lines = AggregatorUtils._probe_line_candidates(
+            {"A": ["http://a/1.m3u8", "http://b/2.m3u8"]}, probe=lambda u: False
+        )
+        self.assertEqual(lines["A"], ["http://a/1.m3u8"])
+
+    def test_probe_line_candidates_caps_lines(self):
+        urls = [f"http://h{i}/{i}.m3u8" for i in range(STREAM_LINE_PROBE_MAX + 2)]
+        lines = AggregatorUtils._probe_line_candidates(
+            {"A": urls[:STREAM_LINE_PROBE_MAX]}, probe=lambda u: True
+        )
+        self.assertEqual(lines["A"], urls[:STREAM_LINE_MAX])
+
+    def test_prepare_public_channels_attaches_reachable_lines(self):
+        """集成：公开源旧链被排除，CCTV-1 线路表 = 本轮可达的内置候选，选中地址居首"""
+        public = [
+            {
+                "name": "CCTV-1 综合",
+                "tvg_name": "CCTV-1 综合",
+                "group_title": "央视",
+                "url": "http://pub/old.m3u8",
+            }
+        ]
+        with (
+            mock.patch.object(
+                SourceUtils, "fetch_all_public_channels", return_value=public
+            ),
+            mock.patch(
+                "core.aggregator.probe_stream",
+                side_effect=lambda url, **kw: "old" not in url and "45.192" not in url,
+            ),
+            mock.patch.object(AggregatorUtils, "_load_failures", return_value={}),
+            mock.patch.object(AggregatorUtils, "_save_failures"),
+        ):
+            chans = AggregatorUtils.prepare_public_channels()
+        c1 = [c for c in chans if c["name"] == "CCTV-1 综合"][0]
+        self.assertEqual(c1["_lines"][0], c1["url"])
+        self.assertTrue(all("old" not in u for u in c1["_lines"]))
+        self.assertFalse(any("45.192" in u for u in c1["_lines"]), "不可达候选不进线路表")
+        self.assertTrue(
+            any("cmsrict.com/gitv_live/G_CCTV-1-HQ" in u for u in c1["_lines"])
+        )
 
 
 if __name__ == "__main__":

@@ -5,7 +5,8 @@
 ## 功能特性
 
 - **HNTV 官方接口封装**：带签名鉴权（`timestamp` + `sign`）的直播列表 / EPG 数据代理
-- **多源 m3u 聚合**：HNTV 官方 + 3 个公开源（iptv-org / hujingguang / wwb521），按地址质量择优去重，分组输出（河南卫视 → 央视 → 卫视 → 自定义 → B站直播）
+- **多源 m3u 聚合**：HNTV 官方 + 5 个公开源（iptv-org / hujingguang / wwb521 / zbds / vbskycn），按内置可信优先级 + 地址质量择优去重，分组输出（河南卫视 → 央视 → 卫视 → 自定义 → B站直播）
+- **多线路自愈**：同一频道输出多行同名 `#EXTINF`（每路一行，最多 5 路），播放端（mytv-android）自动合并为多线路并在失败/断流时切下一路；线路只包含聚合时实测可达的候选，央视使用抓帧核实过内容的内置首选链路（cmsrict / bfgd / txiptv 等），避免境外抖动中转与慢源
 - **自定义流频道**：`sources` 表 `type=custom`，把外部工具转流地址（如抖音经 streamlink/ffmpeg 转出的本地 HLS）以稳定地址并入聚合，不参与探测（见 [DOUYIN_LIVE.md](DOUYIN_LIVE.md)）
 - **管理后台**：`/admin/*` 管理直播源、频道覆盖、监控、日志与运行时设置（session 鉴权，`ADMIN_PASSWORD` 为空则管理功能整体禁用）
 - **B 站直播接入**：配置 `BILIBILI_ROOMS` 的 UP 主 uid，开播判定后以代理地址加入列表（B 站 CDN 防盗链校验 Referer，播放器直连 403，必须经本服务 m3u8 重写 + 分片反代）
@@ -153,7 +154,7 @@ gunicorn -c gunicorn.conf.py main:app
 | 端点 | 认证 | 说明 |
 |---|---|---|
 | `GET /health` | 无 | 健康检查 |
-| `GET /api/live.m3u8` | 无 | 多源聚合直播列表（播放器主用） |
+| `GET /api/live.m3u8` | 无 | 多源聚合直播列表（播放器主用；同名频道多行=多线路） |
 | `GET /api/live.xml` | 无 | EPG 节目单 XML |
 | `GET /api/live.xml.gz` | 无 | EPG 节目单 gzip 压缩版 |
 | `GET /api/proxy` | Bearer token | 代理 HNTV 官方直播列表 |

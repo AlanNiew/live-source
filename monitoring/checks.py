@@ -80,13 +80,14 @@ class CheckUtils:
     def check_m3u():
         """
         检测核心功能：/api/live.m3u8 返回 200 且频道数 ≥ 阈值（DB 设置优先，config 兜底）
+        多线路输出时同一频道有多行 #EXTINF，按频道名去重计数（不能按行数算）
         :return: (正常bool, 频道数int)
         """
         try:
             r = requests.get(M3U_URL, timeout=10)
             if r.status_code != 200:
                 return False, 0
-            count = r.text.count('#EXTINF')
+            count = SourceUtils.count_channels(r.text)
             return count >= CheckUtils._min_channel_count(), count
         except Exception as e:
             _logger.warning(f"m3u 检测请求失败: {str(e)}")
@@ -131,6 +132,8 @@ class CheckUtils:
         只统计 http(s) 流：rtmp 等非 HTTP 协议 requests 无法探测，跳过不计入分母
         行级状态机语义（与旧版逐行等价）：EXTINF 行更新当前 group/name（缺 group-title
         则沿用上一组）；任何裸 http(s) 行都收集并归属当前 group/name
+        多线路输出时同一频道会有多行（每路一行），这里按行返回全部线路，
+        由 run_stream_check_once 按 (group, name) 合并：任一路可达即频道可达
         :return: (url, group, name) 列表；拉取失败返回空列表
         """
         try:
@@ -259,7 +262,7 @@ class CheckUtils:
                 "detail": "聚合列表拉取失败或无流地址",
             }]
         else:
-            # 并发探测所有流（严格判定：仅 200/206 可达，与聚合过滤的宽松口径区分）
+            # 并发探测所有线路（严格判定：仅 200/206 可达，与聚合过滤的宽松口径区分）
             with ThreadPoolExecutor(max_workers=concurrency) as executor:
                 results = list(executor.map(probe_stream, [u for u, _, _ in items]))
             # 落库：本轮流探测明细（每频道一条，整轮批量写入，失败静默不影响检测）
@@ -274,9 +277,15 @@ class CheckUtils:
                 db.save_stream_history_batch(rows)
             except Exception:
                 pass
-            # 按分组统计
+            # 同一频道多线路：按 (group, name) 合并，任一路可达即该频道可达
+            # （客户端会自动换线，监控口径必须与用户实际观感一致，避免首路抖动误报）
+            channel_lines = {}
+            for idx, (_url, group, name) in enumerate(items):
+                channel_lines.setdefault((group, name), []).append(idx)
+            # 按分组统计（频道粒度，不是线路粒度）
             groups = defaultdict(lambda: [0, 0])  # group -> [可达数, 总数]
-            for (url, group, name), ok in zip(items, results):
+            for (group, name), idxs in channel_lines.items():
+                ok = any(results[i] for i in idxs)
                 groups[group][1] += 1
                 if ok:
                     groups[group][0] += 1
