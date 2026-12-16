@@ -260,8 +260,21 @@ class AggregatorUtils:
             key = SourceUtils.normalize_name(ch["name"])
             bucket = ranked.setdefault(key, [])
             # 多源同一地址（如 vbskycn 直连与 jsdelivr 镜像内容完全相同）只保留
-            # 一份，避免探测择优把有限的尝试次数浪费在重复地址上
-            if any(c[0]["url"] == ch["url"] for c in bucket):
+            # 一份，避免探测择优把有限的尝试次数浪费在重复地址上。
+            # 同一 URL 同时出现在公开源与内置池时保留内置那份：内置带 _priority /
+            # _curated，若保留先出现的公开源副本，会丢掉首选优先级与多线路资格
+            # （2026-12-16 实测 cztv/hebtv/gmxw/bfgd 133/204/246 就因此被挤出线路表）。
+            dup_idx = next(
+                (i for i, c in enumerate(bucket) if c[0]["url"] == ch["url"]), None
+            )
+            if dup_idx is not None:
+                existing = bucket[dup_idx][0]
+                if ch.get("_priority", 0) > existing.get("_priority", 0):
+                    bucket[dup_idx] = (
+                        ch,
+                        SourceUtils.score_url(ch["url"]),
+                        ch.get("_resolution", 0),
+                    )
                 continue
             bucket.append(
                 (ch, SourceUtils.score_url(ch["url"]), ch.get("_resolution", 0))

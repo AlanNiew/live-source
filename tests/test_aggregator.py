@@ -573,6 +573,30 @@ class BuiltinChannelsTest(unittest.TestCase):
         )
         self.assertTrue(all(c.get("priority", 0) >= 2 for c in c1))
 
+    def test_duplicate_url_between_public_and_builtin_keeps_builtin(self):
+        """公开源与内置池同一 URL 时保留内置副本（丢 _priority/_curated 会漏线路）"""
+        public = [
+            {
+                "name": "CCTV-14 少儿",
+                "url": "https://event.pull.hebtv.com/jishi/cp2.m3u8",
+                "tvg_name": "CCTV-14 少儿",
+                "group_title": "央视",
+            }
+        ]
+        chans = public + AggregatorUtils._builtin_channels()
+        ranked = AggregatorUtils.rank_public(chans)
+        entries = [
+            c
+            for c in ranked["CCTV-14 少儿"]
+            if c[0]["url"] == "https://event.pull.hebtv.com/jishi/cp2.m3u8"
+        ]
+        self.assertEqual(len(entries), 1, "同一 URL 只保留一份")
+        self.assertTrue(entries[0][0].get("_curated"))
+        self.assertEqual(entries[0][0].get("_priority"), 3)
+        best = AggregatorUtils.choose_reachable(ranked, probe=lambda u: True)
+        lines = AggregatorUtils._build_line_candidates(ranked, best)["CCTV-14 少儿"]
+        self.assertIn("https://event.pull.hebtv.com/jishi/cp2.m3u8", lines)
+
     def test_choose_reachable_default_probe_is_strict(self):
         """择优默认探测必须走严格口径（与监控一致），403 不再被选入列表"""
         ranked = {
